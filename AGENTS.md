@@ -59,7 +59,9 @@ Module docstrings explain the why; read the one you are about to change.
   prices, limits, artifact storage, signing keys. There is no private-key setting, on purpose.
   Two decompression caps: `max_decompressed_bytes` (256 MB, a gzip/bz2/zip stream, counted as
   it inflates) and `max_workbook_xml_bytes` (512 MB, all the XML parts of an xlsx/ods, every
-  sheet counted though one is parsed); `engine/limits.py`'s `Limits` defaults equal them.
+  sheet counted though one is parsed); two export caps for convert's `output_format`,
+  `max_export_bytes` (64 MB a file) and `max_export_xlsx_cells` (500,000); `engine/limits.py`'s
+  `Limits` defaults equal them.
 - `errors.py`: `AimartError` subclasses, each with `code`, `http_status` (always >= 400) and a
   concrete `hint`. Raising one is what guarantees the caller is not charged. `InternalError.of()`
   is the one 500 for an unexpected exception (the isolated child, REST's
@@ -85,7 +87,11 @@ Module docstrings explain the why; read the one you are about to change.
   default, pyarrow when labels exist), `inspect.py` (footer-only stats), `tabular.py` (preview
   and SELECT-only query: inputs are views over DuckDB's own Parquet reader (`_native_view`), long
   cells are cut inside DuckDB, rows are built by position, results over `MAX_RESULT_BYTES` are
-  refused), `isolate.py`
+  refused; `markdown_cell` escapes a Markdown cell: line breaks, controls, HTML, `\`, `|`, a
+  `]` before `(` or `[`), `export.py` (convert's `output_format`: csv, json, ndjson, jsonl and
+  xlsx files and inline markdown, written from the converted Parquet with one aggregate pass
+  deciding, per column and nested path, what JSON or Excel cannot hold, as a note; xlsx text
+  cells are inline strings, never formulas; openpyxl imported inside the writer), `isolate.py`
   (forkserver child per job: deadline, a watchdog on RSS plus the job's temporary files (its temp
   directory and the `job_dirs` the service passes) for `job_memory_limit_mb`, a per-job temp
   directory the parent deletes; a crash is logged by type and frames, never its text), `limits.py`
@@ -121,14 +127,21 @@ Module docstrings explain the why; read the one you are about to change.
   outputs provisional until `commit()` or `discard_withheld()`; `hold()` pins what a running
   call reads. A local output lives until its `expires_at`: capacity evicts only expired ones,
   and a `busy` refusal's hint (and `details.retry_after_s`) says when enough will have expired
-  (`MIN_RESIDENCY_S` is gone). On GCS eviction drops only the cache.
+  (`MIN_RESIDENCY_S` is gone). On GCS eviction drops only the cache. A record carries its
+  `media_type` (Parquet when absent: records 0.2.0 wrote), and every artifact's bytes are
+  `<id>/data.parquet` whatever their type; `put(..., media_type=, expires_at=)` lets a convert's
+  export expire the same second as its Parquet.
 - `service.py`: `Service`, the **one** implementation of every operation, used by REST and MCP.
   `_job()` holds a job slot and `store.hold()` from before any input is fetched; all URL and
   base64 inputs of a call share one `max_input_bytes` budget; a queued call gives up when
   its payment window would not fit the wait (`Settings.queue_wait_for`: the 300 s window minus
   60 s to settle, `fetch_timeout_s` and the operation's timeout; or `queue_wait_s` when set);
   `convert_upload` copies an upload into the convert's own work directory, inside
-  the slot (an empty one is refused); `_execute` runs every engine call (inspect and preview
+  the slot (an empty one is refused); with `output_format`, `_export` runs `export_table` as a
+  second isolated job in the same slot, within what the conversion left of `convert_timeout_s`,
+  after deleting all of the work directory but `out.parquet`, and the export is stored after
+  the Parquet as an output of its own (a failure discards both); inspect, preview, query and
+  the premium tools refuse an export's id (422, unpaid); `_execute` runs every engine call (inspect and preview
   too) in the child, its work directory counted toward the cap. `query` takes a map of table
   names (`data` + up to 7 joined artifacts) for one query price. Before the quote:
   `check_input`, `check_parquet_input` (inline bytes that cannot be Parquet, for inspect and
@@ -160,7 +173,9 @@ Module docstrings explain the why; read the one you are about to change.
 - `api/`: `app.py` (`create_app`; routes, OpenAPI `x-payment-info`, middleware order;
   `_body_check` and `_form_check` refuse a request that can only fail before the 402;
   `InternalErrorMiddleware`, inside the body limit and outside the x402 middleware, makes any
-  other exception the typed 500, never settled), `middleware.py` (access log, rate limit, body
+  other exception the typed 500, never settled; `_upload_check` refuses an upload form part the
+  route does not declare, and the route refuses one FormPeek did not see), `middleware.py`
+  (access log, rate limit, body
   limit, `FormPeekMiddleware`: reads up to 1 MiB of an upload form before the payment
   middleware, and a field still open there to its end, applying Starlette's form limits (1 MiB a
   field, 1000 fields, 1000 files) and noting empty file parts, then replays it unchanged),
@@ -734,6 +749,26 @@ not the access log. A settled answer whose `extensions` nest about 300 levels de
 MCP response fail (ExceptionGroup at the client) after the settlement while REST delivers
 (review 2026-11-16, low; the SDK's own client does the same): the payer is charged and gets
 `isError`; no real facilitator is known to send that.
+Known gaps of convert's `output_format` (design review 2026-11-28; none paid for yet): an
+export's stored id (in its manifest) passed to inspect, preview or query is quoted and verified
+before its 422, unpaid, like an expired id (invariant 7's class). Export caps are checked after
+the verify, as the row count is not known before the quote, and a COPY can write past 64 MB
+before its check (the job's memory cap bounds it). Exports are kept until they expire, so a
+convert may now store up to 64 MB more and Modal's 1 GiB answers 503 `busy` sooner. `_publish`
+still copies, hashes and uploads both files on the event loop, outside the 150 s sum of
+`tests/unit/test_modal_deploy.py`: measure a 64 MB export's publish on Modal, and xlsx at 500,000
+cells (3 s on a laptop core; Modal reserves a quarter of one) before release, and lower
+`AIMART_MAX_EXPORT_XLSX_CELLS` through `RUNTIME_ENV` if it takes over 20 s; moving `put` to a
+worker thread needs a store lock. xlsx and Markdown keep less than the Parquet: times to the
+millisecond, instants as UTC wall time, text cut at 32,767 characters, '' an empty cell like
+null, and a Markdown export is a cut view. CSV is not formula-escaped (a note counts the cells).
+A rollback to 0.2.0 cannot read a record with `media_type` (an hour at most, until it expires).
+The docs read from main (SKILL.md, the recipes, README) are live at merge: merge, release and
+deploy together. Already broken before it, and filed apart: verify with `artifact_id` compares
+the stored record, not the bytes, though README, the guide, `verify_provenance` and `VerifyBody`
+say it re-checks the hash; the download route ignores the filename in its URL; a caller's
+Parquet with a negative interval is an untyped 500 (`writer.py`); a forced `options.format` that
+reads 0 rows says nothing.
 (The 422 for a time past 9999 in preview and query and the 413 for
 `read_csv` running out of memory are tested in `integration/test_final_isolate_gaps.py`;
 DuckDB's `memory_limit` no longer sits above the job cap, `unit/test_fix_csv_memory.py`.)

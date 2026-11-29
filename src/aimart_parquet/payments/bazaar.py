@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from aimart_parquet.engine.models import OUTPUT_FORMATS
+
 # Where the sample inputs are published: this repository's main branch, as raw files.
 SAMPLES = "https://raw.githubusercontent.com/balogvn/aimart/main/docs/examples"
 # Stands for the deployment's own address in an output example (see example_output).
@@ -27,6 +29,12 @@ _SOURCE_PROPS: dict[str, Any] = {
     "filename": {"type": "string", "description": "Original filename, e.g. survey.sav."},
     "artifact_id": {"type": "string", "description": "artifact_id from a previous convert."},
 }
+
+# convert's output_format, as both convert routes take it (the upload form's field is text).
+_OUTPUT_FORMAT = (
+    "Also return the cleaned table in this format, beside the Parquet, for the same price: "
+    "csv, json, ndjson, jsonl, xlsx, or markdown (inline). Omit it for the Parquet only."
+)
 
 _REPORT_EXAMPLE = {
     "artifact": {
@@ -66,6 +74,11 @@ EXAMPLES: dict[str, dict[str, Any]] = {
                         "digital (not scanned) PDF; see /openapi.json."
                     ),
                 },
+                "output_format": {
+                    "type": "string",
+                    "enum": list(OUTPUT_FORMATS),
+                    "description": _OUTPUT_FORMAT,
+                },
             },
         },
         "output": _REPORT_EXAMPLE,
@@ -77,6 +90,11 @@ EXAMPLES: dict[str, dict[str, Any]] = {
             "properties": {
                 "file": {"type": "string", "description": "The data file (multipart form field)."},
                 "options": {"type": "string", "description": "ConvertOptions as a JSON string."},
+                "output_format": {
+                    "type": "string",
+                    "description": f"{_OUTPUT_FORMAT} One of: {', '.join(OUTPUT_FORMATS)}; send "
+                    "it before the file.",
+                },
             },
         },
         "output": _REPORT_EXAMPLE,

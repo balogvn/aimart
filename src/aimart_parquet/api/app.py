@@ -67,7 +67,15 @@ from aimart_parquet.api.schemas import (
 from aimart_parquet.artifacts import ArtifactStore, build_store
 from aimart_parquet.config import Settings, get_settings
 from aimart_parquet.demand import CapabilityAck, CapabilityRequest, DemandSignals
-from aimart_parquet.engine.models import ConvertOptions, ConvertResult, InspectResult, TabularResult
+from aimart_parquet.engine.models import (
+    OUTPUT_FORMAT_DESCRIPTION,
+    ConvertOptions,
+    ConvertResult,
+    ExportFormat,
+    InspectResult,
+    TabularResult,
+    export_format,
+)
 from aimart_parquet.errors import AimartError, ArtifactNotFound, InvalidRequest
 from aimart_parquet.logs import configure as configure_logging
 from aimart_parquet.mcp.server import argument_checker, build_mcp
@@ -86,7 +94,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("aimart")
 
-PARQUET_MIME = "application/vnd.apache.parquet"
 MCP_BODY_LIMIT = 16 * 1024 * 1024
 JSON_BODY_LIMIT = 16 * 1024 * 1024
 SWEEP_INTERVAL_S = 60
@@ -161,10 +168,44 @@ def _convert_options(options: str | None) -> ConvertOptions:
         ) from exc
 
 
+def _output_format(value: str | None) -> ExportFormat | None:
+    """The upload form's ``output_format`` field, as the route parses it (and the check before
+    it): plain text to FastAPI, so its values are checked here. Empty is omitted."""
+    return export_format(value or None)
+
+
+# The parts /v1/convert/upload reads. Any other was charged for and ignored: a probe that sent
+# sheet= and output_format= as form fields (before output_format existed) settled and got the
+# first sheet back as Parquet.
+UPLOAD_PARTS = ("file", "options", "output_format")
+
+
+def _undeclared(names: Iterable[str]) -> InvalidRequest | None:
+    unknown = sorted(set(names) - set(UPLOAD_PARTS))
+    if not unknown:
+        return None
+    shown = ", ".join(name[:64] for name in unknown[:10])
+    return InvalidRequest(
+        f"/v1/convert/upload does not take {shown}.",
+        hint=f"Its form fields are: {', '.join(UPLOAD_PARTS)}; you were not charged.",
+    )
+
+
 def _upload_check(peek: FormPeek) -> None:
-    """The upload route's ``options`` as it parses them, then what the reader of the upload's
+    """The upload route's form parts as it reads them: only the ones it declares, its
+    ``output_format`` and ``options`` as it parses them, then what the reader of the upload's
     format (``options.format``, else what the start of its file and its filename make it)
-    would refuse about them."""
+    would refuse about them. Only what starts in the first 1 MiB is seen here (FormPeek): the
+    route refuses the rest itself, after the verify, unpaid.
+
+    Undeclared parts are refused only beside a ``file`` part. A form without one is how
+    catalogs ask for the price (with a dummy file part of another name, as multipart needs a
+    file), and its paid retry is refused for the missing file before the verify anyway."""
+    if "file" in peek.filenames or "file" in peek.files:
+        refusal = _undeclared([*peek.fields, *peek.files, *peek.filenames])
+        if refusal is not None:
+            raise refusal
+    _output_format(peek.fields.get("output_format"))
     options = _convert_options(peek.fields.get("options"))
     Service.check_options(
         options,
@@ -490,7 +531,7 @@ def create_app(
 
     @app.get(
         "/v1/artifacts/{artifact_id}/{filename}",
-        summary="Download a converted Parquet file (free, signed link)",
+        summary="Download a converted file: the Parquet or its export (free, signed link)",
         response_class=FileResponse,
         openapi_extra=free,
     )
@@ -505,29 +546,53 @@ def create_app(
                 "This download link is invalid or has expired.", hint="Convert the file again."
             )
         art, path = store.get(artifact_id)
-        return FileResponse(path, media_type=PARQUET_MIME, filename=art.filename)
+        # The record's type: a convert's export is served as CSV, JSON, xlsx; nosniff keeps a
+        # browser from reading a caller's text as HTML.
+        return FileResponse(
+            path,
+            media_type=art.media_type,
+            filename=art.filename,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     # ------------------------------------------------------------------ paid routes
     @app.post(
         "/v1/convert",
-        summary="Convert a file (URL or base64) to Parquet",
+        summary="Convert a file (URL or base64) to Parquet, and on request CSV, JSON, Excel or "
+        "Markdown",
         response_model=ConvertResult,
         openapi_extra=paid("convert"),
     )
     async def convert(body: ConvertBody) -> ConvertResult:
-        return await service.convert(body.source(), body.options)
+        return await service.convert(body.source(), body.options, output_format=body.output_format)
 
     @app.post(
         "/v1/convert/upload",
-        summary="Convert an uploaded file to Parquet",
+        summary="Convert an uploaded file to Parquet, and on request CSV, JSON, Excel or Markdown",
         response_model=ConvertResult,
         openapi_extra=paid("convert_upload"),
     )
     async def convert_upload(
+        request: Request,
         file: Annotated[UploadFile, File(description="The data file.")],
         options: Annotated[str | None, Form(description="ConvertOptions as a JSON string.")] = None,
+        output_format: Annotated[
+            str | None,
+            Form(
+                description=f"{OUTPUT_FORMAT_DESCRIPTION} Send it before the file: only the "
+                "fields in the first 1 MiB of the form are checked before the price is quoted."
+            ),
+        ] = None,
     ) -> ConvertResult:
-        return await service.convert_upload(file.read, file.filename, _convert_options(options))
+        # A part FormPeek did not see (after 1 MiB of file) is refused here, after the verify
+        # and unpaid; FastAPI has parsed the whole form by now.
+        refusal = _undeclared((await request.form()).keys())
+        if refusal is not None:
+            raise refusal
+        fmt = _output_format(output_format)
+        return await service.convert_upload(
+            file.read, file.filename, _convert_options(options), output_format=fmt
+        )
 
     @app.post(
         "/v1/inspect",

@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from aimart_parquet.artifacts import _ID as _ARTIFACT_ID
-from aimart_parquet.engine.models import ConvertOptions, DuckText
+from aimart_parquet.engine.models import (
+    OUTPUT_FORMAT_DESCRIPTION,
+    ConvertOptions,
+    DuckText,
+    OutputFormatName,
+)
 from aimart_parquet.errors import InvalidRequest
 from aimart_parquet.quantum.models import PortfolioOptions, QuantumCompressOptions
 from aimart_parquet.service import MAX_QUERY_TABLES, TABLE_NAME, SourceRef, inputs_among
@@ -96,6 +101,12 @@ class SourceBody(BaseModel):
 
 class ConvertBody(SourceBody):
     options: ConvertOptions = Field(default_factory=ConvertOptions)
+    # Top level, beside options: there it is in the enum agents read in tools/list and the
+    # OpenAPI document (inside ConvertOptions it would sit under $defs, next to options.format,
+    # which reads the input), and the Apify Actor's pinned ConvertOptions stays as it is.
+    output_format: OutputFormatName | None = Field(
+        default=None, description=OUTPUT_FORMAT_DESCRIPTION
+    )
 
     def precheck(self, service: Service) -> None:
         service.check_convert(self.source(), self.options)

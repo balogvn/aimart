@@ -209,6 +209,12 @@ PROBLEMS: list[tuple[str, dict[str, Any], str]] = [
         "expected_schema names column 'a' twice.",
     ),
     (*_convert(null_values=["\x00"]), "must not contain a NUL character (\\x00)"),
+    # convert's output_format, beside options: its enum is the schema's.
+    (
+        "/v1/convert",
+        {"content_base64": B64, "output_format": "xls"},
+        "Input should be 'parquet', 'csv', 'json', 'ndjson', 'jsonl', 'xlsx' or 'markdown'",
+    ),
 ]
 
 
@@ -292,6 +298,38 @@ async def test_the_guide_quotes_the_upload_form_refusal(paid_app: kit.AppHarness
     )
     message = _refused(r, 400, "invalid_request")["message"]
     assert f'"{message}"' in GUIDE
+
+
+@pytest.mark.parametrize(
+    ("data", "message", "hint"),
+    [
+        (
+            {"output_format": "xls"},
+            "output_format 'xls' is not one of: parquet, csv, json, ndjson, jsonl, xlsx, markdown.",
+            None,
+        ),
+        (
+            {"sheet": "1"},
+            "/v1/convert/upload does not take sheet.",
+            "Its form fields are: file, options, output_format; you were not charged.",
+        ),
+    ],
+    ids=["output-format", "undeclared-part"],
+)
+async def test_the_guide_quotes_the_upload_form_part_refusals(
+    data: dict[str, str], message: str, hint: str | None, paid_app: kit.AppHarness
+) -> None:
+    # The form's fields are plain text to FastAPI: the route and the check before the quote
+    # read output_format, and refuse a part it does not declare, with these words.
+    r = await paid_app.http.post(
+        "/v1/convert/upload", files={"file": ("a.csv", b"a\n1\n", "text/csv")}, data=data
+    )
+    error = _refused(r, 400, "invalid_request")
+    assert error["message"] == message
+    assert f'"{message}"' in GUIDE
+    if hint is not None:
+        assert error["hint"] == hint
+        assert f'"{hint}"' in GUIDE
 
 
 def test_the_docs_state_the_limits_the_code_applies() -> None:

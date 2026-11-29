@@ -3,6 +3,7 @@
 aimart-parquet serve              # REST + MCP over HTTP (x402-paid)
 aimart-parquet mcp                # MCP over stdio, local files, free
 aimart-parquet convert data.sav   # one-off conversion, prints the report
+aimart-parquet convert data.sav --output-format csv   # and data.csv beside data.parquet
 aimart-parquet inspect out.parquet
 """
 
@@ -17,6 +18,7 @@ from pathlib import Path
 import anyio
 
 from aimart_parquet import __version__
+from aimart_parquet.engine.models import OUTPUT_FORMATS
 
 
 def _serve(args: argparse.Namespace) -> int:
@@ -82,7 +84,12 @@ def _convert(args: argparse.Namespace) -> int:
     service = _local_service()
 
     async def run() -> object:
-        return await service.convert(SourceRef(path=args.input), options, output_path=args.output)  # type: ignore[attr-defined]
+        return await service.convert(  # type: ignore[attr-defined]
+            SourceRef(path=args.input),
+            options,
+            output_path=args.output,
+            output_format=args.output_format,
+        )
 
     try:
         result = anyio.run(run)
@@ -127,6 +134,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     convert.add_argument(
         "--options", help='ConvertOptions as JSON, e.g. \'{"sort_by": ["date"]}\'.'
+    )
+    convert.add_argument(
+        "--output-format",
+        choices=OUTPUT_FORMATS,
+        default=None,
+        help="Also write the table in this format beside the Parquet (markdown: printed in the "
+        "result's export.text).",
     )
     convert.set_defaults(func=_convert)
 

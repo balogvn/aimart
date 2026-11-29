@@ -52,7 +52,7 @@ Pass exactly one input:
 - `artifact_id`: a file converted earlier, converted again with new `options` (an
   `expected_schema`, say), on REST and by `convert_to_parquet` alike.
 - REST only: `POST /v1/convert/upload` as multipart (`file`, plus optional `options` as a
-  JSON string).
+  JSON string and `output_format`, both sent before the file). It takes no other part.
 
 A file may be gzip-, bz2- or zip-compressed, once or twice: a zip of `data.csv.gz` is read as
 the CSV. Compressed three times, or with xz, zstd, lz4, 7z or rar, it is refused with 415
@@ -126,6 +126,30 @@ inference had to set to null. A column declared `string` keeps its original text
 reject. A number becomes a `bool` only if it is 0 or 1. A scale larger than the precision is
 an invalid request, refused before any price is quoted (section 6).
 
+**Other formats back.** `options.format` names the *input* format and never changes the
+output. To get the cleaned table back as CSV, JSON, NDJSON, Excel or Markdown as well as
+Parquet, pass `output_format` beside `options` (`{"url": "...", "output_format": "csv"}`; a
+form field on `/v1/convert/upload`; a `convert_to_parquet` argument over MCP). The price is the
+same, `artifact` is still the Parquet, and the result gains `export`:
+
+- `csv`, `json` (one array of row objects), `ndjson` or `jsonl` (one object per line, the same
+  bytes), `xlsx` (one sheet, `data`): a file of its own, with a signed `export.download_url`,
+  `media_type`, `size_bytes`, `sha256`, `rows`, and an `export.provenance` signature. It
+  becomes unreachable the same second as the Parquet (`export.expires_at`), and an unpaid call
+  leaves neither behind.
+- `markdown`: the table itself in `export.text`, up to 500 rows and 64 KiB, cells cut at 2,000
+  characters, with `export.truncated: true` when rows were left out. Nothing is stored or
+  signed.
+
+`export.notes` says what the export writes differently from the Parquet, column by column:
+`1 NaN or infinite value in column 'x' is null: JSON has no NaN or Infinity.`,
+`Column 'id' is written as text: it holds integers beyond +-9,007,199,254,740,991, which JSON readers round.`,
+`Column 'ts' is written as UTC wall time: Excel times have no zone.`, and for CSV
+`2 values in column 'f' start with =, +, - or @ (or a tab or carriage return): a spreadsheet may run them as formulas; for Excel ask for xlsx.`
+CSV values are exact and never rewritten; an xlsx writes every text cell as text, never as a
+formula. SPSS, Stata and SAS labels stay in the Parquet's metadata: pass `value_labels` `both`
+or `apply` to export the label text.
+
 **PDFs.** Tables in digital (not scanned) PDFs convert too. `pdf_pages` picks the pages to read
 (`"1-3,7"`; by default every page, up to the first 300), and `pdf_table` picks one table by its
 0-based index in the report's `available_sheets` (by default the largest). Scanned PDFs (no text
@@ -137,7 +161,9 @@ it.
 
 ## 4. Look, then ask
 
-Keep using the `artifact_id`. Artifacts live for `AIMART_ARTIFACT_TTL_S`, one hour by default.
+Keep using the `artifact_id`: `artifact.id`, the Parquet, even when you asked for an
+`output_format` (an export is a download and has no `id` to pass on). Artifacts live for
+`AIMART_ARTIFACT_TTL_S`, one hour by default.
 `artifact.expires_at` is the exact time it becomes unreachable, download link included, on every
 server: an output is never evicted before then to make room (the server answers 503 `busy`
 instead). After that, convert again. Deletion follows (`data_retention` in `GET /pricing` says when).
@@ -167,7 +193,9 @@ happens, aggregate in SQL instead of paging through raw rows.
 
 ## 5. Download and verify (free)
 
-`artifact.download_url` is a signed link that expires with the artifact. To check the file:
+`artifact.download_url` is a signed link that expires with the artifact, and so is
+`export.download_url`. To check either file (an export's `provenance` is its own, and its
+manifest names the export):
 
 - call `POST /v1/verify` (or the `verify_provenance` tool) with the `manifest` and
   `signature` from `artifact.provenance` (add `artifact_id` to re-hash the stored file), or
@@ -212,6 +240,14 @@ decided from the request alone:
   invalid.", with the problem "Form field 'options' is larger than 1024 KB, the most one field
   may hold.", "The form has more than 1000 fields." or "The form has more than 1000 files.".
   Send long `options` to `POST /v1/convert` as JSON, with a `url` or `content_base64`.
+- An `output_format` that is not one of `parquet`, `csv`, `json`, `ndjson`, `jsonl`, `xlsx` or
+  `markdown`: on REST the schema problem "Input should be 'parquet', 'csv', 'json', 'ndjson',
+  'jsonl', 'xlsx' or 'markdown'", on the upload form 400 `invalid_request`, "output_format
+  'xls' is not one of: parquet, csv, json, ndjson, jsonl, xlsx, markdown.", and over MCP the
+  SDK's "Error executing tool convert_to_parquet: ..." text. The upload form takes only its own
+  parts: beside a `file` part, any other is 400 `invalid_request`, such as "/v1/convert/upload
+  does not take sheet.", with the hint "Its form fields are: file, options, output_format; you
+  were not charged." (such a part used to be ignored, and charged for).
 - Not exactly one input: 400 `invalid_request`, "Provide exactly one input; got 0 (none)." or
   "Provide exactly one input; got 2 (url, artifact_id).". The hint names the inputs that route
   or tool takes: "Set one of: url, content_base64, artifact_id." for `POST /v1/inspect` and
@@ -251,8 +287,9 @@ decided from the request alone:
 An unpaid empty body (or `{}`), an unpaid upload form without its file, and an unpaid MCP call
 with no arguments still get the price quote. Sent with a payment, they are refused like any
 other request that can only fail. A tool this deployment does not serve is a free "Unknown
-tool" error. For `/v1/convert/upload`, put the `options` part before the `file` part: only
-the fields that start in the first 1 MiB of the form are checked before the quote.
+tool" error. For `/v1/convert/upload`, put the `options` and `output_format` parts before the
+`file` part: only the fields that start in the first 1 MiB of the form are checked before the
+quote (the route refuses a later bad one itself, after the payment is verified, unpaid).
 
 | code | HTTP | what to do |
 |---|---:|---|
@@ -301,12 +338,28 @@ The `input_too_large` messages, and what to change (numbers are the defaults):
   so when you passed it), or pass `options.infer_types=false` to keep text columns as text.
 - "The output exceeds the artifact budget: ...": the converted file is larger than everything
   this server keeps. Send fewer rows or columns.
+- An export (`output_format`) over its caps, checked once the table is converted, after the
+  payment is verified, and not charged, with nothing stored: "The csv export is N MB, over the
+  64 MB limit for an export." (any export file), "The table has N cells (R rows x C columns),
+  over the 500,000-cell limit for an xlsx export.", "The table has N columns, over the 16,384 an
+  xlsx sheet holds.", "The table has N rows, over the 1,048,575 an xlsx sheet holds below its
+  header." or "The table's header row alone is over the 64 KiB a markdown export holds.". Ask
+  for csv or ndjson instead of xlsx, omit `output_format` and query the Parquet, or send fewer
+  rows or columns. The export runs within what the conversion left of its time and memory: a
+  timeout, the job's memory budget or "The xlsx export needs more memory than this server
+  allows." during it come with a hint that names the export.
 - "The result is over 64 MB after long cells were cut to 2000 characters." (preview or query):
   select fewer columns or shorter lists, or lower `limit`.
 - "Previewing N rows into row group I would decode over 1 GB of text.": lower `offset`, or
   select fewer text columns.
 - A PDF page, or the pages read, drawing too much or ruling too large a grid (see section 3):
   pass `pdf_pages`.
+
+inspect, preview, query and the premium tools refuse the id of an export (its manifest's
+`artifact_id`), after the payment is verified and unpaid: 422 `invalid_input`, "artifact_id
+names a csv export, not a Parquet artifact.". Pass `artifact.id`, the Parquet. An export also
+refuses values nested more than 16 levels deep (422, "Column 'x' nests values more than 16
+levels deep, deeper than a csv export writes.").
 
 Preview and query also refuse, with 422 `invalid_input`: "Column 'x' of type ... cannot be
 shown." for a value with no JSON form, such as a time past year 9999 (cast it in SQL,

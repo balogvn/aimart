@@ -167,16 +167,20 @@ def web() -> Any:
     cpu=CPU_REQUEST, memory=(MEMORY_REQUEST_MB, MEMORY_LIMIT_MB), timeout=300, secrets=secrets
 )
 async def selftest() -> dict[str, Any]:
-    """Convert and read back a small CSV through the isolated job child, then check the memory
-    watchdog stops a job, in this image on Modal's hardware. The deploy runs it before the smoke
-    test: job isolation (a forkserver child, RSS read from /proc) is what Modal's sandbox could
-    break, and no unpaid route exercises it. Uses a scratch store, never the Volume.
+    """Convert and read back a small CSV through the isolated job child, export it as xlsx and
+    read that back, then check the memory watchdog stops a job, in this image on Modal's
+    hardware. The deploy runs it before the smoke test: job isolation (a forkserver child, RSS
+    read from /proc) is what Modal's sandbox could break, and no unpaid route exercises it. The
+    xlsx export is the one thing every local test would pass with openpyxl missing from the
+    image (it was a dev dependency until convert's output_format). Uses a scratch store, never
+    the Volume.
 
     With a CDP key configured, one authenticated GET /supported (no payment) fails the deploy
     when CDP refuses the key: in production a refused key only moves Base to xpay, and nothing
     else would show that the listing it was set up for stopped."""
     import base64  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
+    from urllib.parse import urlsplit  # noqa: PLC0415
 
     from aimart_parquet.artifacts import build_store  # noqa: PLC0415
     from aimart_parquet.config import Settings  # noqa: PLC0415
@@ -202,6 +206,22 @@ async def selftest() -> dict[str, Any]:
         inspected = await service.inspect(SourceRef(artifact_id=result.artifact.id))
         if inspected.rows != 1000:
             raise RuntimeError(f"converted {inspected.rows} rows, expected 1000")
+        exported = (
+            await service.convert(source(1000), ConvertOptions(), output_format="xlsx")
+        ).export
+        if exported is None or exported.download_url is None:
+            raise RuntimeError("convert with output_format='xlsx' returned no export file")
+        # /v1/artifacts/<id>/<filename>: the export's id is in its link (and its manifest).
+        _, stored = service.store.get(urlsplit(exported.download_url).path.split("/")[3])
+        import openpyxl  # noqa: PLC0415 - the export job, in the child, needed it first
+
+        book = openpyxl.load_workbook(stored, read_only=True)
+        try:
+            xlsx_rows = sum(1 for _ in book["data"].iter_rows()) - 1  # less the header
+        finally:
+            book.close()
+        if xlsx_rows != 1000:
+            raise RuntimeError(f"the xlsx export holds {xlsx_rows} rows, expected 1000")
         # The watchdog first looks 0.1 s into a job: 300,000 rows keep the job running past that.
         capped = settings.model_copy(update={"job_memory_limit_mb": 1})
         try:
@@ -216,6 +236,7 @@ async def selftest() -> dict[str, Any]:
             raise RuntimeError("a 1 MB job memory cap did not stop the job")
         return {
             "rows": inspected.rows,
+            "xlsx_rows": xlsx_rows,
             "watchdog": watchdog,
             "cdp": await cdp.check_key(settings),  # raises CdpKeyError on 401/403 or a bad key
         }

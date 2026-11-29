@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast, get_args
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
@@ -50,6 +50,38 @@ class ValueLabelMode(StrEnum):
 ColumnType = Literal[
     "string", "int64", "float64", "bool", "date", "timestamp", "timestamptz", "decimal"
 ]
+
+# What convert can return besides the Parquet. One type for REST, the upload form, MCP and the
+# CLI, so every surface shows agents the same enum. jsonl is ndjson's bytes under its own name.
+ExportFormat = Literal["csv", "json", "ndjson", "jsonl", "xlsx", "markdown"]
+# output_format's values: 'parquet' (or null, or omitted) is today's answer, the Parquet only.
+OutputFormatName = Literal["parquet", "csv", "json", "ndjson", "jsonl", "xlsx", "markdown"]
+EXPORT_FORMATS: tuple[str, ...] = get_args(ExportFormat)
+OUTPUT_FORMATS: tuple[str, ...] = get_args(OutputFormatName)
+OUTPUT_FORMAT_DESCRIPTION = (
+    "Also return the cleaned table in this format, beside the Parquet, for the same price: csv, "
+    "json (one array of row objects), ndjson or jsonl (one object per line), xlsx (one sheet), "
+    "or markdown (a table inline in export.text, cut to fit; export.truncated says so). A file "
+    "comes back as export.download_url (in local mode, export.path beside the Parquet). Omit it "
+    "(or pass parquet) for the Parquet only; inspect, preview and query read the Parquet, "
+    "artifact.id."
+)
+
+
+def export_format(value: str | None) -> ExportFormat | None:
+    """``output_format`` as convert serves it: None for the Parquet alone ('parquet', null or
+    omitted), else the export's format. The upload form's field is plain text to FastAPI, so a
+    value no surface offers is refused here, typed, as REST's schema and MCP's refuse it."""
+    if value is None or value == "parquet":
+        return None
+    if value not in EXPORT_FORMATS:
+        shown = value if len(value) <= 40 else value[:40] + "..."
+        raise InvalidRequest(
+            f"output_format {shown!r} is not one of: {', '.join(OUTPUT_FORMATS)}.",
+            hint="Pass one of them, or omit output_format for the Parquet alone; you were not "
+            "charged.",
+        )
+    return cast("ExportFormat", value)
 
 
 def _duck_text(value: str) -> str:
@@ -174,8 +206,14 @@ class ConvertOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # A probe that set format 'csv' on a JSON file to get CSV back was charged for a 200 of 0
+    # rows: the field reads the input, and output_format (beside options) picks what comes back.
     format: InputFormat | None = Field(
-        default=None, description="Force the input format. Omit to auto-detect."
+        default=None,
+        description=(
+            "Force the INPUT format (how to read the file). Omit to auto-detect. It never "
+            "changes the output: for CSV, JSON or Excel back, set output_format."
+        ),
     )
     sheet: str | int | None = Field(
         default=None,
@@ -377,9 +415,69 @@ class ArtifactRef(BaseModel):
     )
 
 
+class ExportRef(BaseModel):
+    """The cleaned table in the format ``output_format`` asked for, beside the Parquet.
+
+    A file export is stored as an artifact of its own in the same paid call, so it is withheld,
+    expires and counts against the storage budget exactly as the Parquet does, and it is signed
+    with its own manifest. It has no ``id`` to pass on: inspect, preview and query read the
+    Parquet (``artifact.id``), and an export is a download.
+    """
+
+    format: ExportFormat = Field(description="The output_format asked for.")
+    media_type: str = Field(description="The file's content type (markdown: the text's).")
+    rows: int = Field(
+        description="Rows in the export: all of the table's, except in a truncated markdown table."
+    )
+    filename: str = Field(description="The Parquet's name with the export's extension.")
+    size_bytes: int
+    sha256: str
+    expires_at: str | None = Field(
+        default=None,
+        description=(
+            "RFC 3339 UTC time after which the export and its download link are unreachable, "
+            "the same second as the Parquet artifact's (deletion follows; see data_retention in "
+            "/pricing). Absent for markdown, which comes inline."
+        ),
+    )
+    download_url: str | None = Field(
+        default=None, description="Signed HTTPS link to the export file, valid until expiry."
+    )
+    path: str | None = Field(default=None, description="Local file path (local mode only).")
+    provenance: Provenance | None = Field(
+        default=None,
+        description=(
+            "Post-quantum signature over this file, separate from the Parquet's. Inline "
+            "markdown is not signed."
+        ),
+    )
+    text: str | None = Field(default=None, description="markdown only: the table itself.")
+    truncated: bool | None = Field(
+        default=None,
+        description=(
+            "markdown only: true when the table holds fewer rows than the Parquet (it is cut "
+            "to fit a row limit and 64 KiB)."
+        ),
+    )
+    notes: list[str] = Field(
+        default_factory=list,
+        description=(
+            "What the export writes differently from the Parquet (NaN as null in JSON, large "
+            "integers as text, labels it does not carry, ...)."
+        ),
+    )
+
+
 class ConvertResult(BaseModel):
-    artifact: ArtifactRef
+    artifact: ArtifactRef  # always the Parquet: clients and tests read it as one
     report: ConversionReport
+    export: ExportRef | None = Field(
+        default=None,
+        description=(
+            "The table in output_format, when one was asked for. artifact is still the Parquet, "
+            "which inspect, preview and query read."
+        ),
+    )
     hint: str | None = Field(
         default=None, description="Pointer to premium features (local mode only)."
     )

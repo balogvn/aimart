@@ -28,6 +28,7 @@ import decimal
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -349,17 +350,34 @@ def render(
         writer.writerows([[_text_cell(v) for v in r] for r in rows])
         result.text = buf.getvalue()
     else:
-
-        def esc(v: Any) -> str:
-            return _text_cell(v).replace("|", "\\|").replace("\n", " ")
-
         lines = [
-            "| " + " | ".join(esc(c) for c in columns) + " |",
+            "| " + " | ".join(markdown_cell(c) for c in columns) + " |",
             "|" + "|".join("---" for _ in columns) + "|",
         ]
-        lines += ["| " + " | ".join(esc(v) for v in r) + " |" for r in rows]
+        lines += ["| " + " | ".join(markdown_cell(_text_cell(v)) for v in r) + " |" for r in rows]
         result.text = "\n".join(lines)
     return result
+
+
+# Line breaks of every kind end a table row (a CR alone split a row in two), so they are spaces;
+# so is a tab. The other C0 controls and DEL have no business in a table.
+_MD_BREAKS = re.compile("\r\n|[\r\n\t\x0b\x0c\x85\u2028\u2029]")
+_MD_CONTROLS = re.compile("[\x00-\x08\x0e-\x1f\x7f]")
+_MD_LINK = re.compile(r"\](?=[(\[])")
+
+
+def markdown_cell(text: str) -> str:
+    """One cell of a Markdown table, rendered as the text it holds and nothing else.
+
+    Cells are caller data, and an agent may render the table it reads: '<img src=...>', an
+    autolink '<https://...>' and '![](https://...)' rendered live, and a CR split a row. HTML
+    and entities are escaped (& < >), and so are what would end a cell or start an escape or a
+    link: backslash, pipe, and a ']' before '(' or '['.
+    """
+    text = _MD_CONTROLS.sub("\ufffd", _MD_BREAKS.sub(" ", text))
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("\\", "\\\\").replace("|", "\\|")
+    return _MD_LINK.sub("\\\\]", text)
 
 
 def _pick_columns(names: list[str], wanted: list[str]) -> list[str]:

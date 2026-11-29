@@ -27,6 +27,8 @@ dependencies = [
   "httpx>=0.28.1",
   "json-repair>=0.64.0",
   "mcp>=2.3.0,<3",
+  # Writes the xlsx export (engine/export.py): production images install no dev group.
+  "openpyxl>=3.1.5",
   "pdfplumber>=0.11.10",
   "pyarrow>=26.0.0",
   "pydantic>=2.14.0",
@@ -60,7 +62,6 @@ dev = [
   "hypothesis>=6.169.0",
   "mutmut>=3.8.0",
   "mypy>=2.4.0",
-  "openpyxl>=3.1.5",
   "pip-audit>=2.10.1",
   "polars>=2.0.0",
   "pre-commit>=4.6.2",
@@ -144,7 +145,7 @@ plugins = ["pydantic.mypy"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["pyarrow.*", "pyreadstat.*", "python_calamine.*", "json_repair.*", "duckdb.*", "x402.*", "charset_normalizer.*", "google.*"]
+module = ["pyarrow.*", "pyreadstat.*", "python_calamine.*", "json_repair.*", "duckdb.*", "x402.*", "charset_normalizer.*", "google.*", "openpyxl.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

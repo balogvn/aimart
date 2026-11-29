@@ -77,6 +77,8 @@ class Limits:
     max_decompressed_bytes: int = 256 * 1024 * 1024  # a gzip/bz2/zip stream
     max_workbook_xml_bytes: int = 512 * 1024 * 1024  # all the XML parts of an xlsx/ods
     max_json_repair_bytes: int = 5 * 1024 * 1024
+    max_export_bytes: int = 64 * 1024 * 1024  # a convert's csv, json, ndjson, jsonl or xlsx
+    max_export_xlsx_cells: int = 500_000
     duckdb_memory_limit: str = "1GB"
     duckdb_threads: int = 2
     duckdb_max_temp_size: str = DEFAULT_MAX_TEMP_SIZE
@@ -91,6 +93,8 @@ class Limits:
             max_decompressed_bytes=s.max_decompressed_bytes,
             max_workbook_xml_bytes=s.max_workbook_xml_bytes,
             max_json_repair_bytes=s.max_json_repair_bytes,
+            max_export_bytes=s.max_export_bytes,
+            max_export_xlsx_cells=s.max_export_xlsx_cells,
             duckdb_memory_limit=memory_limit,
             duckdb_threads=s.duckdb_threads,
             duckdb_max_temp_size=max_temp_size,

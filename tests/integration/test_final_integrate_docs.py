@@ -18,10 +18,12 @@ import aimart_testkit as kit
 from aimart_parquet import artifacts
 from aimart_parquet.artifacts import LocalArtifactStore
 from aimart_parquet.config import Settings
-from aimart_parquet.engine import convert, isolate
-from aimart_parquet.errors import AimartError, InputTooLarge
+from aimart_parquet.engine import convert, export, isolate
+from aimart_parquet.errors import AimartError, InputTooLarge, InvalidInput
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import httpx
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -117,6 +119,53 @@ def test_the_guide_quotes_the_output_storage_refusal(tmp_path: Path) -> None:
     assert '"Retry in about N minutes, when enough stored outputs have expired, ..."' in GUIDE
     assert "`details.retry_after_s`" in GUIDE
     assert "retry_after_s" in refusal.details
+
+
+@pytest.mark.anyio
+async def test_the_guide_quotes_the_export_refusals(
+    make_settings: Callable[..., Settings],
+) -> None:
+    # convert's output_format: every refusal after the verify, unpaid, word for word (with N
+    # for the numbers that are the call's own).
+    csv = {"content_base64": kit.b64(b"a,b\n1,2\n3,4\n"), "filename": "x.csv"}
+    async with kit.running_app(make_settings(max_export_bytes=10)) as h:
+        error = _error(
+            await h.paying.post("/v1/convert", json={**csv, "output_format": "csv"}), 413
+        )
+    size = re.sub(
+        r"^The csv export is [\d,.]+ (bytes|MB)", "The csv export is N MB", error["message"]
+    )
+    assert size.endswith("limit for an export.")
+    assert '"The csv export is N MB, over the 64 MB limit for an export."' in GUIDE
+    assert f"over the {Settings(_env_file=None).max_export_bytes // _MB} MB limit" in GUIDE
+    cells = export.xlsx_refusal(1_000, 600, Settings(_env_file=None).max_export_xlsx_cells)
+    assert cells is not None
+    template = re.sub(
+        r"\d[\d,]* cells \([\d,]+ rows x [\d,]+ columns\)",
+        "N cells (R rows x C columns)",
+        cells.message,
+    )
+    assert f'"{template}"' in GUIDE
+    for refusal in (
+        export.xlsx_refusal(1, export.XLSX_MAX_COLUMNS + 1, 10**9),
+        export.xlsx_refusal(export.XLSX_MAX_ROWS + 1, 1, 10**9),
+    ):
+        assert refusal is not None
+        assert f'"{re.sub(r"^The table has [\d,]+", "The table has N", refusal.message)}"' in GUIDE
+    async with kit.running_app(make_settings()) as h:
+        converted = (
+            await h.paying.post("/v1/convert", json={**csv, "output_format": "csv"})
+        ).json()
+        export_id = converted["export"]["provenance"]["manifest"]["artifact_id"]
+        error = _error(await h.paying.post("/v1/inspect", json={"artifact_id": export_id}), 422)
+    assert f'"{error["message"]}"' in GUIDE
+    deep = InvalidInput(
+        f"Column 'x' nests values more than {export.MAX_DEPTH} levels deep, deeper than a csv "
+        "export writes."
+    )
+    assert f'"{deep.message}"' in GUIDE
+    assert '"The table\'s header row alone is over the 64 KiB a markdown export holds."' in GUIDE
+    assert '"The xlsx export needs more memory than this server allows."' in GUIDE
 
 
 def test_the_docs_no_longer_promise_ten_minutes_of_residency() -> None:
