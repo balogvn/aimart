@@ -110,9 +110,10 @@ _SIGNED_NUMBER = f"[+-]{_NUMBER}"  # the plain numbers that start like a formula
 # CASE): 0.2 s for 4,000 float columns.
 _AGGREGATES_PER_SELECT = 256
 # XML 1.0 has no form for these; openpyxl refuses the controls (IllegalCharacterError, a 500).
-# The C0 controls but tab, LF and CR, and U+FFFE and U+FFFF: written as the complement of what
-# XML allows, as CodeQL reads a range of controls such as 0x0E-0x1F as a typo (py/overly-large-range).
-_XML_ILLEGAL = re.compile("[^\t\n\r\x20-�\U00010000-\U0010ffff]")
+# The C0 controls but tab, LF and CR, and U+FFFE and U+FFFF. Written as all C0 controls less
+# those three (the lookbehind): CodeQL reads a range such as 0x0E-0x1F as a likely typo, and
+# a range from 0x00 as meant (py/overly-large-range), as in sources.py.
+_XML_ILLEGAL = re.compile(r"[\x00-\x1f￾￿](?<![\t\n\r])")
 
 
 @dataclass(frozen=True)
