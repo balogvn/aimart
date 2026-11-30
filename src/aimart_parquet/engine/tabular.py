@@ -360,9 +360,11 @@ def render(
 
 
 # Line breaks of every kind end a table row (a CR alone split a row in two), so they are spaces;
-# so is a tab. The other C0 controls and DEL have no business in a table.
+# so is a tab. The other C0 controls and DEL have no business in a table: written as the
+# complement of the breaks (0x09-0x0D), printable ASCII and all past it, as CodeQL reads a range
+# of controls such as 0x0E-0x1F as a typo (py/overly-large-range).
 _MD_BREAKS = re.compile("\r\n|[\r\n\t\x0b\x0c\x85\u2028\u2029]")
-_MD_CONTROLS = re.compile("[\x00-\x08\x0e-\x1f\x7f]")
+_MD_CONTROLS = re.compile("[^\t-\r\x20-\x7e\x80-\U0010ffff]")
 _MD_LINK = re.compile(r"\](?=[(\[])")
 
 
