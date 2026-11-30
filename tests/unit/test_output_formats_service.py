@@ -344,6 +344,25 @@ def test_a_record_written_by_0_2_0_still_loads_as_parquet(tmp_path: Path) -> Non
     assert art.media_type == PARQUET_MIME
 
 
+def test_a_parquet_record_is_written_as_0_2_0_wrote_it(tmp_path: Path) -> None:
+    """The way back is Deploy to Modal on 0.2.0's tag, and 0.2.0 loads a record with
+    Artifact(**meta): one unknown key and it is 'Unknown or expired artifact_id.'. With
+    media_type in every meta.json, every Parquet sold in the hour before a rollback was a 404
+    after it, its signed link still valid (review 2026-11-30). Only an export's record carries
+    the key, and only exports are lost so (AGENTS.md, known gaps)."""
+    store = LocalArtifactStore(
+        tmp_path / "store", ttl_s=3600, max_total_bytes=10**9, secret=b"s" * 32
+    )
+    parquet = store.put(kit.write(tmp_path / "x.parquet", b"PAR1"), "x.parquet")
+    export = store.put(kit.write(tmp_path / "x.csv", b"a\n"), "x.csv", media_type="text/csv")
+    keys = {"id", "filename", "size_bytes", "sha256", "created_at", "expires_at"}  # 0.2.0's
+    assert set(json.loads((store.root / parquet.id / "meta.json").read_text())) == keys
+    exported = json.loads((store.root / export.id / "meta.json").read_text())
+    assert set(exported) == {*keys, "media_type"}
+    assert store.get(parquet.id)[0].media_type == PARQUET_MIME
+    assert store.get(export.id)[0].media_type == "text/csv"
+
+
 def test_a_gcs_blob_without_media_type_rehydrates_as_parquet(tmp_path: Path) -> None:
     from aimart_parquet.artifacts import GcsArtifactStore
 

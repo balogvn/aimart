@@ -296,11 +296,11 @@ price of the conversion alone:
 | `output_format` | `export` | written as |
 |---|---|---|
 | `parquet`, or omitted | none | the Parquet only, as before |
-| `csv` | a signed `download_url` (`text/csv; charset=utf-8`) | RFC 4180: a header row, UTF-8 without a BOM, LF line ends; a null is an empty field and an empty string `""` |
+| `csv` | a signed `download_url` (`text/csv; charset=utf-8`) | RFC 4180: a header row, UTF-8 without a BOM, LF line ends; a null is an empty field (in a table of one column an empty line, with a note) and an empty string `""` |
 | `json` | a signed `download_url` (`application/json`) | one array of row objects, strict RFC 8259 |
 | `ndjson`, `jsonl` | a signed `download_url` (`application/x-ndjson`) | one object per line; the same bytes under either name |
 | `xlsx` | a signed `download_url` | one sheet, `data`, with a header row; every text cell an inline string, never a formula |
-| `markdown` | the table itself in `export.text` | the first rows, up to 500 and 64 KiB, cells cut at 2,000 characters; `export.truncated` says when rows were left out |
+| `markdown` | the table itself in `export.text` | the first rows, up to 500 and 64 KiB, cells cut at 2,000 characters; `export.truncated` says when rows were left out, and a first row over 64 KiB is a 413, not charged |
 
 ```json
 {"export": {"format": "csv", "filename": "sales.csv", "media_type": "text/csv; charset=utf-8",
@@ -330,9 +330,9 @@ a `code`, a `message` and a `hint`. A call that can only fail, decided from the 
 is refused before any price is quoted: a body or arguments that fail the schema, not exactly one
 input, `content_base64` that decodes to no file (or, for inspect, preview and query, to no
 Parquet file), an upload whose file part is empty, an MCP argument the tool does not take, a
-URL that can never be fetched, or SQL of up to 256 characters that is not one `SELECT` (400
-`invalid_request`, 422 `invalid_input`, 422 `url_not_allowed` or 400 `query_rejected`, or an
-MCP error result; the full list is in the
+body field sent in the query string, a URL that can never be fetched, or SQL of up to 256
+characters that is not one `SELECT` (400 `invalid_request`, 422 `invalid_input`, 422
+`url_not_allowed` or 400 `query_rejected`, or an MCP error result; the full list is in the
 [agents guide](docs/agents-guide.md#6-handle-errors)). The defaults, which an operator can change:
 
 | limit | default | setting | over it |

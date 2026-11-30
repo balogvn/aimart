@@ -333,6 +333,29 @@ async def test_an_xlsx_over_the_cell_cap_is_a_413_with_nothing_stored_or_settled
         assert stored(h.settings) == set()
 
 
+async def test_a_markdown_export_with_no_row_that_fits_is_a_413_unpaid(
+    paid_app: kit.AppHarness, facilitator: kit.FakeFacilitator
+) -> None:
+    # Before: 200 and settled for $0.02, with export.text the header alone, rows 0, and a note
+    # to ask for csv or ndjson, a second paid call (review 2026-11-30). Long text cells do it:
+    # eleven columns of 2,100 Chinese characters, cut to 2,000 (3 bytes each), pass 64 KiB.
+    text = "数据清洗与转换" * 300
+    data = ",".join(f"answer_{i}" for i in range(11)) + "\n"
+    data += "".join(",".join([text] * 11) + "\n" for _ in range(3))
+    r = await paid_app.paying.post("/v1/convert", json=body("markdown", data.encode()))
+    assert r.status_code == 413, r.text
+    error = r.json()["error"]
+    assert error["code"] == "input_too_large"
+    assert error["message"] == (
+        "The table's first row alone is over the 64 KiB a markdown export holds."
+    )
+    assert error["hint"].startswith("Ask for csv or ndjson instead")
+    assert "not charged" in error["hint"]
+    assert len(facilitator.verified) == 1
+    assert facilitator.settled == []
+    assert stored(paid_app.settings) == set()
+
+
 # ------------------------------------------------------------------------------ budget, expiry
 async def test_the_budget_counts_the_export(
     make_settings: Callable[..., Settings], tmp_path: Path
@@ -435,6 +458,73 @@ async def test_a_form_part_the_route_does_not_take_is_refused_before_any_verify(
     assert (
         error["hint"] == "Its form fields are: file, options, output_format; you were not charged."
     )
+
+
+async def test_a_text_field_sent_as_a_file_part_is_refused_before_any_verify(
+    paid_app: kit.AppHarness, facilitator: kit.FakeFacilitator
+) -> None:
+    # Before: quoted (402), and the paid retry verified, then FastAPI's untyped "The request
+    # body is invalid.": the route's Form(str) got an UploadFile (review 2026-11-30).
+    headers = await payment_header(
+        paid_app, "/v1/convert/upload", files={"file": ("a.csv", CSV, "text/csv")}
+    )
+    for part in ("output_format", "options"):
+        value = b"csv" if part == "output_format" else b"{}"
+        for extra in ({}, headers):
+            r = await paid_app.http.post(
+                "/v1/convert/upload",
+                files={
+                    part: ("value.txt", value, "text/plain"),
+                    "file": ("a.csv", CSV, "text/csv"),
+                },
+                headers=extra,
+            )
+            error = await _refused_unquoted(r, facilitator)
+            assert error["message"] == f"{part} must be a text field, not a file part."
+            assert error["hint"] == (
+                "Send it as a plain form field, without a filename; you were not charged."
+            )
+    both = {
+        "options": ("o.json", b"{}", "application/json"),
+        "output_format": ("f.txt", b"csv", "text/plain"),
+        "file": ("a.csv", CSV, "text/csv"),
+    }
+    r = await paid_app.http.post("/v1/convert/upload", files=both, headers=headers)
+    error = await _refused_unquoted(r, facilitator)
+    assert error["message"] == "options and output_format must be text fields, not file parts."
+    assert error["hint"] == (
+        "Send them as plain form fields, without a filename; you were not charged."
+    )
+
+
+async def test_a_body_field_in_the_query_string_is_refused_before_any_verify(
+    paid_app: kit.AppHarness, facilitator: kit.FakeFacilitator
+) -> None:
+    # Before: quoted, verified, settled for $0.02 and answered with export null, on both
+    # routes: FastAPI drops a query parameter a route does not declare (review 2026-11-30).
+    headers = await payment_header(paid_app, "/v1/convert", json=body())
+    for extra in ({}, headers):
+        r = await paid_app.http.post("/v1/convert?output_format=csv", json=body(), headers=extra)
+        error = await _refused_unquoted(r, facilitator)
+        assert error["message"] == (
+            "/v1/convert reads output_format from its JSON body, not from the query string."
+        )
+        assert error["hint"] == "Send it in the JSON body; you were not charged."
+    upload = {"files": {"file": ("a.csv", CSV, "text/csv")}}
+    headers = await payment_header(paid_app, "/v1/convert/upload", **upload)
+    for extra in ({}, headers):
+        r = await paid_app.http.post(
+            "/v1/convert/upload?options=%7B%7D&output_format=csv", headers=extra, **upload
+        )
+        error = await _refused_unquoted(r, facilitator)
+        assert error["message"] == (
+            "/v1/convert/upload reads options and output_format from its form, not from the "
+            "query string."
+        )
+        assert error["hint"] == "Send them in the form; you were not charged."
+    # A query parameter no route reads is not one the caller meant for it: still quoted.
+    probe = await paid_app.http.post("/v1/convert?utm_source=x", json=body("csv"))
+    assert probe.status_code == 402
 
 
 async def test_a_part_after_a_large_file_is_refused_by_the_route_unpaid(

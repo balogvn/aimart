@@ -367,12 +367,14 @@ _MD_LINK = re.compile(r"\](?=[(\[])")
 
 
 def markdown_cell(text: str) -> str:
-    """One cell of a Markdown table, rendered as the text it holds and nothing else.
+    """One cell of a Markdown table: its text, with no HTML, image or inline link in it.
 
     Cells are caller data, and an agent may render the table it reads: '<img src=...>', an
     autolink '<https://...>' and '![](https://...)' rendered live, and a CR split a row. HTML
     and entities are escaped (& < >), and so are what would end a cell or start an escape or a
-    link: backslash, pipe, and a ']' before '(' or '['.
+    link: backslash, pipe, and a ']' before '(' or '['. Not neutralized (AGENTS.md, known
+    gaps): a GFM renderer still links a bare URL, a 'www.' name or an e-mail address, and
+    bidi controls (U+202A-U+202E, U+2066-U+2069) pass through.
     """
     text = _MD_CONTROLS.sub("\ufffd", _MD_BREAKS.sub(" ", text))
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

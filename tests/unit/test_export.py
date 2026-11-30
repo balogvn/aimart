@@ -16,6 +16,7 @@ import io
 import json
 import subprocess
 import sys
+import time
 import tomllib
 import zipfile
 from pathlib import Path
@@ -274,6 +275,29 @@ def test_csv_of_plain_text_has_no_notes(tmp_path: Path) -> None:
     assert info.notes == []
 
 
+def test_a_one_column_csv_counts_the_nulls_it_writes_as_empty_lines(tmp_path: Path) -> None:
+    """A null in a table of one column is a line with nothing on it, which pandas, pyarrow and
+    csv.DictReader skip: 5 rows read back as 3, and nothing said so (review 2026-11-30)."""
+    pq = parquet(tmp_path, "SELECT * FROM (VALUES ('a'), (NULL), (''), ('b'), (NULL)) t(x)")
+    info, out = run(pq, "csv")
+    assert out.read_bytes() == b'x\na\n\n""\nb\n\n'  # '' is "", so only the nulls are empty
+    assert info.rows == 5
+    assert len(list(csv.DictReader(io.StringIO(out.read_text(), newline="")))) == 3
+    assert info.notes == [
+        "2 rows are null in the table's only column and written as empty lines, which readers "
+        "that skip blank lines (pandas, pyarrow, Python's csv.DictReader) drop; ask for ndjson "
+        "to keep every row."
+    ]
+    one, _ = run(parquet(tmp_path, "SELECT * FROM (VALUES (1), (NULL)) t(n)"), "csv")
+    assert one.notes == [
+        "1 row is null in the table's only column and written as an empty line, which readers "
+        "that skip blank lines (pandas, pyarrow, Python's csv.DictReader) drop; ask for ndjson "
+        "to keep every row."
+    ]
+    two, _ = run(parquet(tmp_path, "SELECT * FROM (VALUES ('a', 1), (NULL, NULL)) t(x, n)"), "csv")
+    assert two.notes == []  # ',' is a line
+
+
 # ------------------------------------------------------------------------------ xlsx
 def _sheet_xml(path: Path) -> str:
     with zipfile.ZipFile(path) as z:
@@ -471,6 +495,98 @@ def test_the_hints_name_only_what_the_call_can_change() -> None:
         "charged."
     )
     assert export_hint("xlsx").startswith("Ask for csv or ndjson instead, or omit output_format")
+    # A file has no 64 KiB limit: before, a refused markdown export did not say so.
+    assert export_hint("markdown").startswith(
+        "Ask for csv or ndjson instead, or omit output_format"
+    )
+
+
+# ------------------------------------------------------------------------------ wide tables
+def _select_list(sql: str) -> list[str]:
+    """The top-level entries of ``SELECT a, f(b, c), ... FROM source``."""
+    body = sql.removeprefix("SELECT ").rsplit(" FROM ", 1)[0]
+    entries, depth, start, quoted = [], 0, 0, False
+    for i, ch in enumerate(body):
+        if ch == "'":
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            entries.append(body[start:i].strip())
+            start = i + 1
+    return [*entries, body[start:].strip()]
+
+
+def test_the_aggregate_pass_asks_in_bounded_selects_with_no_conjunction(tmp_path: Path) -> None:
+    """DuckDB plans one SELECT in time quadratic in its expressions when an aggregate holds a
+    conjunction: with one ``count_if(isnan(x) OR isinf(x))`` per column in a single SELECT, a
+    json export of 4,000 float columns took 10.8 s, and a csv of 2,000 text columns (``AND
+    NOT``) 29 s, a 504 nobody paid for that held a job slot (review 2026-11-30). Mixed kinds
+    side by side also check that every answer comes back to its own column across SELECTs."""
+    wide = 300  # of each kind: 900 columns, past one SELECT's share in every format
+    columns_sql = ", ".join(
+        f"'nan'::DOUBLE AS d{i}, '=x' AS t{i}, TIMESTAMP '2025-01-02 03:04:05.0005' AS ts{i}"
+        for i in range(wide)
+    )
+    pq = parquet(tmp_path, f"SELECT {columns_sql}")
+    con = duckdb.connect()
+    asked: list[str] = []
+
+    class Recording:
+        def execute(self, sql: str) -> Any:
+            asked.append(sql)
+            return con.execute(sql)
+
+    source = f"read_parquet('{pq}')"
+    rel = con.sql(f"SELECT * FROM {source}")
+    columns = list(zip(rel.columns, rel.types, strict=True))
+    decide, decided = export_module._Rules.decide, {}
+    for fmt in ("csv", "json", "xlsx"):
+        asked.clear()
+        decided[fmt] = decide(Recording(), source, columns, fmt)  # type: ignore[arg-type]
+        entries = [_select_list(sql) for sql in asked]
+        assert len(entries) > 1, fmt
+        assert max(len(e) for e in entries) <= export_module._AGGREGATES_PER_SELECT
+        assert [x for e in entries for x in e if " OR " in x or " AND " in x] == []
+    assert decided["csv"].notes == [
+        "300 values in columns 't0', 't1', 't2', 't3', 't4', ... start with =, +, - or @ (or a "
+        "tab or carriage return): a spreadsheet may run them as formulas; for Excel ask for xlsx."
+    ]
+    json_rules = decided["json"]
+    assert json_rules.non_finite == {(3 * i + 1, ()) for i in range(wide)}
+    assert len(json_rules.notes) == wide
+    xlsx_notes = decided["xlsx"].notes
+    assert len(xlsx_notes) == 2 * wide
+    assert xlsx_notes[:2] == [
+        "1 NaN or infinite value in column 'd0' is written as the text nan, inf or -inf: Excel "
+        "numbers have none.",
+        "1 value in column 'ts0' has digits finer than a millisecond, which Excel does not keep.",
+    ]
+    assert xlsx_notes[-1] == (
+        "1 value in column 'ts299' has digits finer than a millisecond, which Excel does not keep."
+    )
+
+
+@pytest.mark.parametrize(
+    ("fmt", "value"), [("json", "'nan'::DOUBLE"), ("xlsx", "'nan'::DOUBLE"), ("csv", "'=x'")]
+)
+def test_a_table_of_4000_columns_exports_in_seconds(tmp_path: Path, fmt: str, value: str) -> None:
+    """Before, on one laptop core: 10.8 s (json), about 9 s (xlsx) and nearly 2 minutes (csv),
+    where converting the same table took about a second; on Modal's quarter of a core the
+    export ran out of the convert's 60 s. Now under a second each (the json COPY's
+    ``list_filter`` included: a CASE per column took 4.95 s for 8,000). An in-process bound,
+    not an isolated job's: it leaves a slow CI runner room and still fails the quadratic plan."""
+    pq = parquet(tmp_path, "SELECT " + ", ".join(f"{value} AS c{i}" for i in range(4000)))
+    started = time.perf_counter()
+    info, out = run(pq, fmt)
+    took = time.perf_counter() - started
+    assert info.rows == 1
+    assert out.stat().st_size == info.size_bytes
+    assert took < 6, f"{fmt} export of 4,000 columns took {took:.1f} s"
 
 
 # ------------------------------------------------------------------------------ markdown
@@ -512,6 +628,25 @@ def test_a_markdown_header_over_64_kib_is_refused(tmp_path: Path) -> None:
     assert info.value.message == (
         "The table's header row alone is over the 64 KiB a markdown export holds."
     )
+
+
+def test_a_markdown_table_whose_first_row_is_over_64_kib_is_refused(tmp_path: Path) -> None:
+    """Before: the header alone, rows 0, truncated, and a note to ask for csv, settled as a
+    success for no row of the table (review 2026-11-30). Eleven columns of Chinese text pass
+    64 KiB in one row: cells are cut to max_cell_chars (2,000 characters, 3 bytes each)."""
+    text = "数据清洗与转换" * 300
+    answers = [f"'{text}' AS answer_{i}" for i in range(11)]
+    with pytest.raises(InputTooLarge) as info:
+        run(parquet(tmp_path, f"SELECT {', '.join(answers)} FROM range(20)"), "markdown")
+    assert info.value.message == (
+        "The table's first row alone is over the 64 KiB a markdown export holds."
+    )
+    assert info.value.hint == export_hint("markdown")
+    assert info.value.details["limit_bytes"] == MAX_MARKDOWN_BYTES
+    # Ten such columns fit one row (60 KB) and not two: a cut table, as before.
+    ten = parquet(tmp_path, f"SELECT {', '.join(answers[:10])} FROM range(20)")
+    fits, _ = run(ten, "markdown")
+    assert (fits.rows, fits.truncated) == (1, True)
 
 
 # ------------------------------------------------------------------------------ dependencies

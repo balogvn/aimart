@@ -205,6 +205,18 @@ def _upload_check(peek: FormPeek) -> None:
         refusal = _undeclared([*peek.fields, *peek.files, *peek.filenames])
         if refusal is not None:
             raise refusal
+        # A text field sent as a file part (with a filename) reaches the route as an
+        # UploadFile, which its Form(str) refuses after the verify: quoted and verified for a
+        # call that could only fail (review 2026-11-30).
+        as_files = sorted({"options", "output_format"} & {*peek.files, *peek.filenames})
+        if as_files:
+            one = len(as_files) == 1
+            raise InvalidRequest(
+                f"{' and '.join(as_files)} must be "
+                f"{'a text field, not a file part' if one else 'text fields, not file parts'}.",
+                hint=f"Send {'it as a plain form field' if one else 'them as plain form fields'}, "
+                "without a filename; you were not charged.",
+            )
     _output_format(peek.fields.get("output_format"))
     options = _convert_options(peek.fields.get("options"))
     Service.check_options(
@@ -273,6 +285,11 @@ def _body_check(
     """
     models: dict[tuple[str, str], type[BaseModel]] = {}
     forms = {key: [name for name, _ in parts] for key, parts in _form_routes(app).items()}
+    # What each route reads from its body (or form), and where: the names a query string must
+    # not carry. FastAPI drops a query parameter a route does not declare, so
+    # POST /v1/convert?output_format=csv was quoted, settled and answered without its export
+    # (review 2026-11-30); no paid route declares a query parameter.
+    fields: dict[tuple[str, str], tuple[frozenset[str], str]] = {}
     for route in app.routes:
         if not isinstance(route, APIRoute) or route.body_field is None:
             continue
@@ -280,16 +297,29 @@ def _body_check(
         for method in route.methods or ():
             key = (method, route.path)
             annotation = route.body_field.field_info.annotation
-            if (
-                key not in forms
-                and len(body_params) == 1
+            if key in forms:
+                fields[key] = (frozenset(p.alias for p in body_params), "form")
+            elif (
+                len(body_params) == 1
                 and isinstance(annotation, type)
                 and issubclass(annotation, BaseModel)
             ):
                 models[key] = annotation
+                names = {n for name, f in annotation.model_fields.items() for n in (name, f.alias)}
+                fields[key] = (frozenset(n for n in names if n), "JSON body")
 
     async def check(request: Request, paying: bool) -> JSONResponse | None:
         key = (request.method, request.url.path)
+        names, where = fields.get(key, (frozenset(), ""))
+        misplaced = sorted(names.intersection(request.query_params))
+        if misplaced:
+            shown = " and ".join(misplaced[:10])
+            refusal = InvalidRequest(
+                f"{request.url.path} reads {shown} from its {where}, not from the query string.",
+                hint=f"Send {'it' if len(misplaced) == 1 else 'them'} in the {where}; you were "
+                "not charged.",
+            )
+            return JSONResponse(refusal.to_dict(), status_code=refusal.http_status)
         if key in forms:
             if request.headers.get("content-type", "").startswith(FORM_TYPES):
                 return None

@@ -1,9 +1,11 @@
-"""A Markdown table holds its cells as text, and nothing else (``tabular.markdown_cell``).
+"""A Markdown table holds its cells as text: no HTML, image or inline link
+(``tabular.markdown_cell``).
 
 Cells are caller data, and the agent reading a preview, a query or a convert's markdown export
 may render it. Before: a CR alone split a row in two (only LF was escaped), and '<img src=...>',
-an autolink '<https://...>' and '![](https://...)' rendered live. The pinned outputs in
-test_tabular.py and test_fix_readers_tabular.py keep their expected text.
+an autolink '<https://...>' and '![](https://...)' rendered live. A bare URL still becomes a
+link in a GFM renderer (AGENTS.md, known gaps). The pinned outputs in test_tabular.py and
+test_fix_readers_tabular.py keep their expected text.
 """
 
 from __future__ import annotations

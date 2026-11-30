@@ -12,9 +12,11 @@ Every difference between an export and its Parquet is a note, decided per column
 inside nested values) from one aggregate pass before anything is written:
 
 * csv: RFC 4180, a header row, UTF-8 without a BOM, LF line ends; NULL is an empty field and
-  '' is written ``""``. Values are exact and are never formula-escaped (exact values are the
-  product, and xlsx is safe by construction): cells that a spreadsheet would run as formulas
-  are counted in a note instead. Nested values are JSON text, under the JSON rules.
+  '' is written ``""`` (in a table of one column a NULL is so an empty line, which many
+  readers skip: a note counts them). Values are exact and are never formula-escaped (exact
+  values are the product, and xlsx is safe by construction): cells that a spreadsheet would
+  run as formulas are counted in a note instead. Nested values are JSON text, under the JSON
+  rules.
 * json (one array), ndjson and jsonl (one object per line, the same bytes): strict RFC 8259.
   DuckDB writes NaN and Infinity bare, which no strict parser reads, so they are null; an
   integer column past +-(2^53 - 1) is text, as JavaScript readers round it (AGENTS.md:
@@ -26,7 +28,8 @@ inside nested values) from one aggregate pass before anything is written:
   starting with = + - @, a tab or CR also carries Excel's quote prefix. Excel holds 15 digits
   and dates from 1900 to 9999: columns past those are text, with a note.
 * markdown: preview's Markdown table (``tabular.render`` escapes it), cut to the rows that fit
-  64 KiB, inline in the result and never stored.
+  64 KiB, inline in the result and never stored; a table whose first row alone is over that
+  is refused (413), as no row of it could be delivered.
 
 openpyxl is imported inside the xlsx writer: the forkserver preloads engine.tabular and
 engine.convert into every child (engine/isolate.py), and a top-level import here, if this
@@ -96,7 +99,16 @@ _DATES = frozenset({"date", *_ISO_TIMESTAMPS, *_CAST_TIMESTAMPS})
 # What a spreadsheet may run as a formula when it opens a CSV, unless the cell is a plain number.
 FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
 _FORMULA_SQL = "['=', '+', '-', '@', chr(9), chr(13)]"
-_PLAIN_NUMBER = r"[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?"
+_NUMBER = r"([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?"
+_PLAIN_NUMBER = f"[+-]?{_NUMBER}"
+_SIGNED_NUMBER = f"[+-]{_NUMBER}"  # the plain numbers that start like a formula ('-5')
+# DuckDB plans one SELECT in time quadratic in its expressions for some shapes: a conjunction
+# (OR, AND NOT) or a CASE in each. One aggregate per column took 8.4 s for 4,000 float columns
+# of one row, and a CSV of 2,000 text columns 29 s (review 2026-11-30): a 504 nobody paid for,
+# holding a job slot all the while. The aggregates hold no conjunction, and are asked in
+# SELECTs of at most this many, which bounds what is left (csv's text of a timestamp is a
+# CASE): 0.2 s for 4,000 float columns.
+_AGGREGATES_PER_SELECT = 256
 # XML 1.0 has no form for these; openpyxl refuses the controls (IllegalCharacterError, a 500).
 _XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
 
@@ -115,9 +127,11 @@ class ExportInfo:
 
 def export_hint(fmt: str) -> str:
     """What a caller whose export failed can change, in this call's own terms."""
+    # xlsx and markdown have limits of their own (cells, sheet size, 64 KiB inline) that a
+    # csv or ndjson file of the same table does not.
     first = (
         "Ask for csv or ndjson instead, or omit output_format and query the Parquet"
-        if fmt == "xlsx"
+        if fmt in {"xlsx", "markdown"}
         else "Omit output_format and query the Parquet"
     )
     return f"{first}, or send fewer rows or columns; you were not charged."
@@ -292,15 +306,23 @@ class _Rules:
                 checks.append(rules._xlsx_column(i, name, kind, ask))
             if fmt == "csv" and _is_text(kind):
                 text = _text(expr, kind)
+                # The cells that start like a formula, less the signed numbers among them: the
+                # same count as 'starts like one AND NOT a plain number', without the AND NOT.
                 [at] = ask(
-                    f"count_if(list_contains({_FORMULA_SQL}, left({text}, 1)) AND NOT "
-                    f"regexp_full_match({text}, {literal(_PLAIN_NUMBER)}))"
+                    f"count_if(list_contains({_FORMULA_SQL}, left({text}, 1))) - "
+                    f"count_if(regexp_full_match({text}, {literal(_SIGNED_NUMBER)}))"
                 )
                 formulas.append((name, at))
+        # A null in a table of one column is a row with nothing on it: pandas, pyarrow and
+        # Python's csv.DictReader skip blank lines, so they read fewer rows than export.rows.
+        blank: list[int] = []
+        if fmt == "csv" and len(columns) == 1:
+            blank = ask(f"count(*) - count({ident(columns[0][0])})")
         values: list[Any] = []
-        if aggregates:
-            row = con.execute(f"SELECT {', '.join(aggregates)} FROM {source}").fetchone()
-            values = list(row) if row is not None else [None] * len(aggregates)
+        for start in range(0, len(aggregates), _AGGREGATES_PER_SELECT):
+            part = aggregates[start : start + _AGGREGATES_PER_SELECT]
+            row = con.execute(f"SELECT {', '.join(part)} FROM {source}").fetchone()
+            values.extend(row if row is not None else [None] * len(part))
         for check in checks:
             check(values)
         if fmt == "csv":
@@ -308,6 +330,13 @@ class _Rules:
                 [(name, int(values[at] or 0)) for name, at in formulas],
                 sum(1 for name, _ in columns if _looks_like_formula(name)),
             )
+            if blank and (count := int(values[blank[0]] or 0)):
+                rules.notes.append(
+                    f"{_n(count, 'row')} {_be(count)} null in the table's only column and "
+                    f"written as {'an empty line' if count == 1 else 'empty lines'}, which "
+                    "readers that skip blank lines (pandas, pyarrow, Python's csv.DictReader) "
+                    "drop; ask for ndjson to keep every row."
+                )
         return rules
 
     def _json_leaf(
@@ -326,10 +355,9 @@ class _Rules:
         kid = kind.id
         if kid in _FLOATS:
             [at] = ask(
-                f"sum(len(list_filter({values}, lambda aimart_x: isnan(aimart_x) OR "
-                "isinf(aimart_x))))"
+                f"sum(len(list_filter({values}, lambda aimart_x: NOT isfinite(aimart_x))))"
                 if listed
-                else f"count_if(isnan({values}) OR isinf({values}))"
+                else f"count_if(NOT isfinite({values}))"
             )
 
             def floats(got: list[Any]) -> None:
@@ -413,7 +441,7 @@ class _Rules:
 
             return decimals
         if kid in _FLOATS:
-            [at] = ask(f"count_if(isnan({expr}) OR isinf({expr}))")
+            [at] = ask(f"count_if(NOT isfinite({expr}))")
 
             def floats(got: list[Any]) -> None:
                 if count := int(got[at] or 0):
@@ -431,16 +459,15 @@ class _Rules:
                 else ("TIMESTAMP '1900-01-01'", "TIMESTAMP '9999-12-31 23:59:59.999999'")
             )
             outside, finer = ask(
-                f"count_if(isinf({as_ts}) OR {as_ts} < {first} OR {as_ts} > {last})",
+                # An infinite date is past both ends, so it is counted here too.
+                f"count_if({as_ts} < {first}) + count_if({as_ts} > {last})",
                 # Excel keeps times to the millisecond; nanoseconds go when cast to TIMESTAMP.
+                # Both functions give sub-minute digits, and null for an infinite value.
                 "0"
                 if kid == "date"
-                else f"count_if(CASE WHEN isinf({as_ts}) THEN false ELSE "
-                + (
-                    f"epoch_ns({expr}) % 1000000 <> 0 END)"
-                    if kid == "timestamp_ns"
-                    else f"epoch_us({as_ts}) % 1000 <> 0 END)"
-                ),
+                else f"count_if(nanosecond({expr}) % 1000000 <> 0)"
+                if kid == "timestamp_ns"
+                else f"count_if(microsecond({as_ts}) % 1000 <> 0)",
             )
 
             def dates(got: list[Any]) -> None:
@@ -613,7 +640,11 @@ def _json(
     if kid in _FLOATS:
         if key not in rules.non_finite:
             return None
-        return f"CASE WHEN isnan({expr}) OR isinf({expr}) THEN NULL ELSE {expr} END"
+        # Null when NaN or infinite. Not a CASE: the planner pays for a CASE (and an OR) in each
+        # column quadratically (see _AGGREGATES_PER_SELECT): 'CASE WHEN isfinite(x) THEN x END'
+        # took 4.95 s for 8,000 such columns of one row, this 1.19 s, and 25% more than the
+        # CASE to write 2 million rows of 4.
+        return f"list_filter([{expr}], lambda aimart_f: isfinite(aimart_f))[1]"
     if kid == "decimal":
         return f"CAST({expr} AS {'VARCHAR' if key in rules.as_text else 'DOUBLE'})"
     if kid in {"list", "array"}:
@@ -818,6 +849,16 @@ def _markdown(parquet: Path, *, rows: int, max_chars: int) -> ExportInfo:
             break
         size += need
         kept += 1
+    if body and not kept:
+        # Before: a header and no row, settled as a success (a table of 11 long Chinese text
+        # columns passes 64 KiB in its first row, as cells are cut at max_cell_chars and only
+        # then escaped). A call that can deliver no row of the table is not one to charge for.
+        raise InputTooLarge(
+            f"The table's first row alone is over the {MAX_MARKDOWN_BYTES // 1024} KiB a "
+            "markdown export holds.",
+            hint=export_hint("markdown"),
+            limit_bytes=MAX_MARKDOWN_BYTES,
+        )
     text = "\n".join(head + body[:kept])
     truncated = result.truncated or kept < len(body)
     total = result.total_rows if result.total_rows is not None else kept

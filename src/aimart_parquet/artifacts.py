@@ -323,8 +323,15 @@ class LocalArtifactStore:
 
     @staticmethod
     def _write_meta(folder: Path, art: Artifact) -> None:
+        data = asdict(art)
+        # A Parquet's record is written as 0.2.0 wrote it: 0.2.0 loads meta.json with
+        # Artifact(**...), and an unknown key made every paid output of the last TTL a 404
+        # after a rollback, not only the exports. The loader's default reads it back as Parquet.
+        # (GCS blob metadata keeps the key: 0.2.0's _rehydrate picks its keys by name.)
+        if data["media_type"] == PARQUET_MIME:
+            del data["media_type"]
         tmp = folder / "meta.json.tmp"
-        tmp.write_text(json.dumps(asdict(art)))
+        tmp.write_text(json.dumps(data))
         tmp.replace(folder / "meta.json")
 
     def _persist(self, art: Artifact) -> None:

@@ -174,7 +174,9 @@ Module docstrings explain the why; read the one you are about to change.
   `_body_check` and `_form_check` refuse a request that can only fail before the 402;
   `InternalErrorMiddleware`, inside the body limit and outside the x402 middleware, makes any
   other exception the typed 500, never settled; `_upload_check` refuses an upload form part the
-  route does not declare, and the route refuses one FormPeek did not see), `middleware.py`
+  route does not declare, and `options` or `output_format` sent as a file part, and the route
+  refuses a part FormPeek did not see; `_body_check` refuses a body field sent in a paid
+  route's query string, which FastAPI would drop), `middleware.py`
   (access log, rate limit, body
   limit, `FormPeekMiddleware`: reads up to 1 MiB of an upload form before the payment
   middleware, and a field still open there to its end, applying Starlette's form limits (1 MiB a
@@ -462,7 +464,9 @@ each test's docstring has the incident.
   forms past Starlette's limits or with an empty file part, MCP arguments a tool does not declare
   (but `filename`), an option value the reader of the input's format can never use (that format
   decided from the bytes, as the engine decides it: by the name alone an xlsx named data.csv
-  with encoding 'auto' was refused, a lost sale).
+  with encoding 'auto' was refused, a lost sale). Also charged for and ignored, so refused: an
+  upload form part the route does not declare, and a body field in a paid route's query string
+  (`?output_format=csv` settled and returned no export; `integration/test_output_formats.py`).
   (`integration/test_fix_money_gate.py`, `integration/test_fix_money_upload_check.py`,
   `unit/test_fix_money_form_peek.py`, `unit/test_fix_money_service.py`,
   `integration/test_final_validate_*.py`, `integration/test_final_integrate_empty_upload.py`,
@@ -762,7 +766,16 @@ cells (3 s on a laptop core; Modal reserves a quarter of one) before release, an
 worker thread needs a store lock. xlsx and Markdown keep less than the Parquet: times to the
 millisecond, instants as UTC wall time, text cut at 32,767 characters, '' an empty cell like
 null, and a Markdown export is a cut view. CSV is not formula-escaped (a note counts the cells).
-A rollback to 0.2.0 cannot read a record with `media_type` (an hour at most, until it expires).
+A rollback to 0.2.0 cannot read an export's record: only an export's meta.json has `media_type`
+(a Parquet's is written as 0.2.0 wrote it), so its link is a 404 after one, an hour at most.
+From the review of 2026-11-30: DuckDB plans a CASE per column in time growing with the square
+of the column count, and csv still writes a timestamp or time column's text with one (4,000
+timestamp columns: 1.8 s on a laptop core; the aggregate pass and json's nulls no longer do,
+see `_AGGREGATES_PER_SELECT`), and converting a CSV of 1,000 columns already takes 17.5 s,
+on main too, which leaves its export less of the 60 s. Markdown cells (preview, query and
+export) are not neutralized for GFM autolink literals: a bare URL, a 'www.' name or an e-mail
+address still renders as a link, and bidi controls (U+202A-U+202E, U+2066-U+2069) pass
+through; `markdown_cell` and the guide say so.
 The docs read from main (SKILL.md, the recipes, README) are live at merge: merge, release and
 deploy together. Already broken before it, and filed apart: verify with `artifact_id` compares
 the stored record, not the bytes, though README, the guide, `verify_provenance` and `VerifyBody`

@@ -138,14 +138,18 @@ same, `artifact` is still the Parquet, and the result gains `export`:
   becomes unreachable the same second as the Parquet (`export.expires_at`), and an unpaid call
   leaves neither behind.
 - `markdown`: the table itself in `export.text`, up to 500 rows and 64 KiB, cells cut at 2,000
-  characters, with `export.truncated: true` when rows were left out. Nothing is stored or
-  signed.
+  characters, with `export.truncated: true` when rows were left out (a table whose first row
+  alone is over 64 KiB is refused, 413 and not charged). Nothing is stored or signed. Cells are
+  escaped so that no HTML, image or inline link renders, but a renderer may still turn a bare
+  URL or e-mail address into a link.
 
 `export.notes` says what the export writes differently from the Parquet, column by column:
 `1 NaN or infinite value in column 'x' is null: JSON has no NaN or Infinity.`,
 `Column 'id' is written as text: it holds integers beyond +-9,007,199,254,740,991, which JSON readers round.`,
 `Column 'ts' is written as UTC wall time: Excel times have no zone.`, and for CSV
 `2 values in column 'f' start with =, +, - or @ (or a tab or carriage return): a spreadsheet may run them as formulas; for Excel ask for xlsx.`
+A table of one column writes a null as an empty line, which pandas, pyarrow and Python's
+`csv.DictReader` skip: a note counts them (ask for ndjson to keep every row).
 CSV values are exact and never rewritten; an xlsx writes every text cell as text, never as a
 formula. SPSS, Stata and SAS labels stay in the Parquet's metadata: pass `value_labels` `both`
 or `apply` to export the label text.
@@ -247,7 +251,13 @@ decided from the request alone:
   SDK's "Error executing tool convert_to_parquet: ..." text. The upload form takes only its own
   parts: beside a `file` part, any other is 400 `invalid_request`, such as "/v1/convert/upload
   does not take sheet.", with the hint "Its form fields are: file, options, output_format; you
-  were not charged." (such a part used to be ignored, and charged for).
+  were not charged." (such a part used to be ignored, and charged for), and `options` or
+  `output_format` sent as a file part (with a filename) is "output_format must be a text field,
+  not a file part.".
+- A body field in the query string of a paid route, such as `POST /v1/convert?output_format=csv`:
+  400 `invalid_request`, "/v1/convert reads output_format from its JSON body, not from the
+  query string." (or "from its form" on `/v1/convert/upload`). It used to be ignored, and the
+  call charged. Other query parameters are ignored, as before.
 - Not exactly one input: 400 `invalid_request`, "Provide exactly one input; got 0 (none)." or
   "Provide exactly one input; got 2 (url, artifact_id).". The hint names the inputs that route
   or tool takes: "Set one of: url, content_base64, artifact_id." for `POST /v1/inspect` and
@@ -343,11 +353,12 @@ The `input_too_large` messages, and what to change (numbers are the defaults):
   64 MB limit for an export." (any export file), "The table has N cells (R rows x C columns),
   over the 500,000-cell limit for an xlsx export.", "The table has N columns, over the 16,384 an
   xlsx sheet holds.", "The table has N rows, over the 1,048,575 an xlsx sheet holds below its
-  header." or "The table's header row alone is over the 64 KiB a markdown export holds.". Ask
-  for csv or ndjson instead of xlsx, omit `output_format` and query the Parquet, or send fewer
-  rows or columns. The export runs within what the conversion left of its time and memory: a
-  timeout, the job's memory budget or "The xlsx export needs more memory than this server
-  allows." during it come with a hint that names the export.
+  header.", "The table's header row alone is over the 64 KiB a markdown export holds." or
+  "The table's first row alone is over the 64 KiB a markdown export holds." (long text cells).
+  Ask for csv or ndjson instead of xlsx or markdown, omit `output_format` and query the
+  Parquet, or send fewer rows or columns. The export runs within what the conversion left of
+  its time and memory: a timeout, the job's memory budget or "The xlsx export needs more
+  memory than this server allows." during it come with a hint that names the export.
 - "The result is over 64 MB after long cells were cut to 2000 characters." (preview or query):
   select fewer columns or shorter lists, or lower `limit`.
 - "Previewing N rows into row group I would decode over 1 GB of text.": lower `offset`, or
