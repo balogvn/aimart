@@ -217,11 +217,15 @@ async def selftest() -> dict[str, Any]:
         _, stored = service.store.get(urlsplit(exported.download_url).path.split("/")[3])
         import openpyxl  # noqa: PLC0415 - the export job, in the child, needed it first
 
-        book = openpyxl.load_workbook(stored, read_only=True)
-        try:
-            xlsx_rows = sum(1 for _ in book["data"].iter_rows()) - 1  # less the header
-        finally:
-            book.close()
+        # Opened here and handed over as a file: the store keeps every file as data.parquet,
+        # whatever it holds, and openpyxl refuses a path by its suffix. 0.3.0's first deploy
+        # failed here with the export made and right (tests/integration/test_modal_selftest_runs.py).
+        with stored.open("rb") as file:
+            book = openpyxl.load_workbook(file, read_only=True)
+            try:
+                xlsx_rows = sum(1 for _ in book["data"].iter_rows()) - 1  # less the header
+            finally:
+                book.close()
         if xlsx_rows != 1000:
             raise RuntimeError(f"the xlsx export holds {xlsx_rows} rows, expected 1000")
         # The watchdog first looks 0.1 s into a job: 300,000 rows keep the job running past that.
