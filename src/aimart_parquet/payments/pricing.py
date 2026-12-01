@@ -40,7 +40,8 @@ OPERATIONS: tuple[Operation, ...] = (
         "/v1/convert",
         "price_convert",
         "Convert a messy CSV/JSON/Excel/SPSS/Stata/SAS file, or tables in a digital (not scanned) "
-        "PDF, to clean Parquet (input by URL or base64).",
+        "PDF, to clean Parquet, and on request also to CSV, JSON, NDJSON, Excel or Markdown "
+        "(input by URL or base64; output_format, same price).",
     ),
     Operation(
         "convert_upload",
@@ -49,7 +50,8 @@ OPERATIONS: tuple[Operation, ...] = (
         "/v1/convert/upload",
         "price_convert",
         "Convert an uploaded (multipart) CSV/JSON/Excel/SPSS/Stata/SAS file, or tables in a "
-        "digital (not scanned) PDF, to clean Parquet.",
+        "digital (not scanned) PDF, to clean Parquet, and on request also to CSV, JSON, NDJSON, "
+        "Excel or Markdown (output_format, same price).",
     ),
     Operation(
         "inspect",

@@ -61,6 +61,9 @@ if TYPE_CHECKING:
 log = logging.getLogger("aimart.artifacts")
 
 _ID = re.compile(r"^[A-Za-z0-9_-]{22,64}$")
+# What every artifact was until convert's output_format: a record without a media_type (meta.json
+# and blob metadata written by 0.2.0) is one.
+PARQUET_MIME = "application/vnd.apache.parquet"
 # Listing is a class-A GCS operation (free tier: 5,000 a month, shared with every upload), so
 # the sweep for orphaned blobs is rationed across all instances by a marker in the bucket.
 LISTING_INTERVAL_S = 6 * 3600
@@ -75,6 +78,8 @@ class Artifact:
     sha256: str
     created_at: float
     expires_at: float
+    # Last, with a default: a 0.2.0 meta.json (no media_type) still loads, as a Parquet.
+    media_type: str = PARQUET_MIME
 
     @property
     def expires_iso(self) -> str:
@@ -82,7 +87,14 @@ class Artifact:
 
 
 class ArtifactStore(Protocol):
-    def put(self, src: Path, filename: str) -> Artifact: ...
+    def put(
+        self,
+        src: Path,
+        filename: str,
+        *,
+        media_type: str = PARQUET_MIME,
+        expires_at: float | None = None,
+    ) -> Artifact: ...
     def get(self, artifact_id: str) -> tuple[Artifact, Path]: ...
     def hold(self) -> contextlib.AbstractContextManager[None]: ...
     def commit(self, artifact_ids: Iterable[str]) -> None: ...
@@ -191,7 +203,19 @@ class LocalArtifactStore:
     def new_id(self) -> str:
         return secrets.token_urlsafe(18)
 
-    def put(self, src: Path, filename: str) -> Artifact:
+    def put(
+        self,
+        src: Path,
+        filename: str,
+        *,
+        media_type: str = PARQUET_MIME,
+        expires_at: float | None = None,
+    ) -> Artifact:
+        """Store ``src`` (moved, not copied) as a new artifact, or refuse it typed.
+
+        ``expires_at`` lets a second output of one call expire the same second as the first (a
+        convert's export with its Parquet), never later than this store's TTL from now.
+        """
         size = src.stat().st_size
         if size > self.max_total_bytes:
             # Storing it anyway made enforce_capacity() evict it (and every older artifact)
@@ -208,7 +232,7 @@ class LocalArtifactStore:
         # leaving those out let concurrent paid calls hold a multiple of the RAM disk's budget.
         if not self._make_room(size, strict=True):
             raise self._full(size)
-        art = self._store_local(src, filename)
+        art = self._store_local(src, filename, media_type=media_type, expires_at=expires_at)
         self._persist(art)
         if _record(art.id):
             self._provisional.add(art.id)  # never evicted until the payment layer commits it
@@ -254,11 +278,20 @@ class LocalArtifactStore:
             self._pins[artifact_id] = self._pins.get(artifact_id, 0) + 1
             block[1].append(artifact_id)
 
-    def _store_local(self, src: Path, filename: str) -> Artifact:
+    def _store_local(
+        self,
+        src: Path,
+        filename: str,
+        *,
+        media_type: str = PARQUET_MIME,
+        expires_at: float | None = None,
+    ) -> Artifact:
         artifact_id = self.new_id()
         folder = self.root / artifact_id
         try:
             folder.mkdir(parents=True)
+            # Every artifact's bytes are data.parquet, whatever their type (the record holds
+            # it): the budget, the sweeps and the GCS keys all find a file by that one name.
             dst = folder / "data.parquet"
             shutil.move(src, dst)
             digest = hashlib.sha256()
@@ -266,13 +299,15 @@ class LocalArtifactStore:
                 for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                     digest.update(chunk)
             now = time.time()
+            latest = now + self.ttl_s
             art = Artifact(
                 id=artifact_id,
                 filename=filename,
                 size_bytes=dst.stat().st_size,
                 sha256=digest.hexdigest(),
                 created_at=now,
-                expires_at=now + self.ttl_s,
+                expires_at=latest if expires_at is None else min(expires_at, latest),
+                media_type=media_type,
             )
             self._write_meta(folder, art)
         except OSError as exc:
@@ -288,8 +323,15 @@ class LocalArtifactStore:
 
     @staticmethod
     def _write_meta(folder: Path, art: Artifact) -> None:
+        data = asdict(art)
+        # A Parquet's record is written as 0.2.0 wrote it: 0.2.0 loads meta.json with
+        # Artifact(**...), and an unknown key made every paid output of the last TTL a 404
+        # after a rollback, not only the exports. The loader's default reads it back as Parquet.
+        # (GCS blob metadata keeps the key: 0.2.0's _rehydrate picks its keys by name.)
+        if data["media_type"] == PARQUET_MIME:
+            del data["media_type"]
         tmp = folder / "meta.json.tmp"
-        tmp.write_text(json.dumps(asdict(art)))
+        tmp.write_text(json.dumps(data))
         tmp.replace(folder / "meta.json")
 
     def _persist(self, art: Artifact) -> None:
@@ -527,7 +569,7 @@ class GcsArtifactStore(LocalArtifactStore):
         try:
             blob.upload_from_filename(
                 str(self.root / art.id / "data.parquet"),
-                content_type="application/vnd.apache.parquet",
+                content_type=art.media_type,  # what GCS serves the signed link with
             )
         except Exception as exc:
             # Without the blob the download link (served by GCS) would 404: refuse the output,
@@ -575,6 +617,7 @@ class GcsArtifactStore(LocalArtifactStore):
             sha256=meta["sha256"],
             created_at=float(meta["created_at"]),
             expires_at=float(meta["expires_at"]),
+            media_type=meta.get("media_type", PARQUET_MIME),  # a 0.2.0 blob has none
         )
         if art.expires_at < time.time():
             self._delete_blob(self._key(artifact_id))

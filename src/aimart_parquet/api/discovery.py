@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 from aimart_parquet import __version__
 from aimart_parquet.engine.detect import SUPPORTED_EXTENSIONS
+from aimart_parquet.engine.export import MAX_MARKDOWN_BYTES
+from aimart_parquet.engine.models import EXPORT_FORMATS, OUTPUT_FORMATS
 from aimart_parquet.mcp.server import REMOTE_CONVERT_INPUTS, REMOTE_PARQUET_INPUTS
 from aimart_parquet.payments.pricing import BY_KEY, active_operations
 from aimart_parquet.service import MAX_QUERY_TABLES
@@ -20,8 +22,9 @@ if TYPE_CHECKING:
 
 DESCRIPTION = (
     "Converts messy CSV, JSON, Excel, SPSS, Stata and SAS files, and tables in digital (not "
-    "scanned) PDFs, into clean, typed, schema-validated, zstd-compressed Parquet — then "
-    "inspects, previews and queries it with DuckDB SQL, including joins across converted files. "
+    "scanned) PDFs, into clean, typed, schema-validated, zstd-compressed Parquet (and, on "
+    "request, CSV, JSON, NDJSON, Excel or Markdown) — then inspects, previews and queries it "
+    "with DuckDB SQL, including joins across converted files. "
     "Built for AI agents: no signup, pay per call in USDC via x402. Predictable cost: a fixed "
     "price per call, so a spend cap is exact, and a call that fails is not charged. Every paid "
     "call returns a receipt naming its on-chain transaction, and hosted outputs carry a signed "
@@ -30,9 +33,10 @@ DESCRIPTION = (
 
 # One line for indexes that show an API's purpose (OpenAPI info.x-guidance); /llms.txt has more.
 GUIDANCE = (
-    "Turn a messy data file into Parquet with POST /v1/convert (a public url, or base64 "
-    "content), then inspect, preview or query it with SQL by the returned artifact_id. Each "
-    "call is paid in USDC with x402, and a call that fails is not charged. Guide: /llms.txt."
+    "Turn a messy data file into Parquet, plus CSV, JSON or Excel if asked, with POST "
+    "/v1/convert (a public url, or base64 content), then inspect, preview or query it with SQL "
+    "by the returned artifact_id. Each call is paid in USDC with x402, and a call that fails is "
+    "not charged. Guide: /llms.txt."
 )
 
 # Ready-made code for agents that already hold a Coinbase or Circle wallet (docs/recipes).
@@ -151,6 +155,7 @@ def service_index(settings: Settings) -> dict[str, Any]:
         "x402_discovery": f"{base}/.well-known/x402",
         "source": "https://github.com/balogvn/aimart",
         "formats": list(SUPPORTED_EXTENSIONS),
+        "output_formats": list(OUTPUT_FORMATS),  # convert's output_format; parquet always comes
         "data_retention": retention_policy(settings),
     }
 
@@ -193,6 +198,13 @@ def llms_txt(settings: Settings) -> str:
         "the task and what you would pay.",
         "- convert returns an `artifact_id` and a signed `download_url`; artifacts expire after "
         f"{settings.artifact_ttl_s // 60} minutes.",
+        f"- convert's `output_format` ({', '.join(EXPORT_FORMATS)}) also returns the cleaned "
+        "table in that format as `export`, for the same price: a second signed `download_url` "
+        "that expires with the Parquet, or for markdown the table itself in `export.text` (the "
+        f"first {settings.max_preview_rows} rows that fit {MAX_MARKDOWN_BYTES // 1024} KiB). An "
+        f"export file may be {settings.max_export_bytes // 2**20} MB and an xlsx "
+        f"{settings.max_export_xlsx_cells:,} cells; over that the call fails, unpaid. inspect, "
+        "preview and query read the Parquet, `artifact_id`.",
         f"- Supported extensions: {', '.join(SUPPORTED_EXTENSIONS)} (optionally .gz/.bz2/.zip).",
         "- query accepts one read-only SELECT. Its input is table `data`; `tables` joins up to "
         f"{MAX_QUERY_TABLES - 1} more artifacts by name ({MAX_QUERY_TABLES} tables in total). "

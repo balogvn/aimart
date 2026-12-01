@@ -1,9 +1,10 @@
 # Pay AImart Parquet from the wallet your agent already has
 
-AImart Parquet turns messy data files into clean Parquet and answers SQL over them. Each call is
-paid in USDC on Base with x402: no account, no API key, no subscription. If your agent already
-holds a Coinbase or Circle wallet, one of these recipes plugs it in. Each is one script: set the
-environment variables you already have, run it, and it converts the
+AImart Parquet turns messy data files into clean Parquet (and, on request, CSV, JSON or Excel)
+and answers SQL over them. Each call is paid in USDC on Base with x402: no account, no API key,
+no subscription. If your agent already holds a Coinbase or Circle wallet, one of these recipes
+plugs it in. Each is one script: set the environment variables you already have, run it, and it
+converts the
 [sample CSV](https://raw.githubusercontent.com/balogvn/aimart/main/docs/examples/sales.csv) and
 queries it for $0.025.
 

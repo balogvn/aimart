@@ -10,8 +10,10 @@ Messy data in, clean Parquet out, paid per call by AI agents.
 AImart Parquet is an MCP server and REST API that turns messy CSV/TSV, JSON/NDJSON, Excel,
 SPSS, Stata and SAS files, and tables in digital PDFs, into clean, typed, zstd-compressed
 Parquet. You can then inspect the result (footer only), preview rows, and query it with
-sandboxed, read-only DuckDB SQL, including joins across several files. Agents pay per call in
-USDC with [x402 v2](https://www.x402.org/). There is no signup and no API key.
+sandboxed, read-only DuckDB SQL, including joins across several files. On request the same
+convert call also returns the cleaned table as CSV, JSON, NDJSON, Excel or Markdown, for the
+same price ([output formats](#output-formats)). Agents pay per call in USDC with
+[x402 v2](https://www.x402.org/). There is no signup and no API key.
 
 **Predictable for agents:** each operation has a fixed price, so an agent's spend cap is exact,
 and a call that fails is not charged. Every paid call returns a receipt naming its on-chain
@@ -62,6 +64,7 @@ notes and, on the hosted service, a provenance block with a 3,309-byte ML-DSA-65
 - [Quickstart for agents](#quickstart-for-agents)
 - [Pricing](#pricing)
 - [Supported formats](#supported-formats)
+- [Output formats](#output-formats)
 - [Limits and errors](#limits-and-errors)
 - [Premium quantum tier](#premium-quantum-tier)
 - [Post-quantum provenance](#post-quantum-provenance)
@@ -284,6 +287,44 @@ with `strict` turns the conversion into a validation step. The full option list 
 `ConvertOptions` schema (`/openapi.json`, or the tool's input schema), and the notes are listed
 in the [agents guide](docs/agents-guide.md#3-convert).
 
+## Output formats
+
+A conversion always writes the Parquet artifact: `artifact` is that file, and it is what
+inspect, preview and query read. Add `output_format` to the convert call (beside `options`, on
+`POST /v1/convert`, as a form field on `/v1/convert/upload`, or as a `convert_to_parquet`
+argument) and the result also carries `export`, the same cleaned table in that format, at the
+price of the conversion alone:
+
+| `output_format` | `export` | written as |
+|---|---|---|
+| `parquet`, or omitted | none | the Parquet only, as before |
+| `csv` | a signed `download_url` (`text/csv; charset=utf-8`) | RFC 4180: a header row, UTF-8 without a BOM, LF line ends; a null is an empty field (in a table of one column an empty line, with a note) and an empty string `""` |
+| `json` | a signed `download_url` (`application/json`) | one array of row objects, strict RFC 8259 |
+| `ndjson`, `jsonl` | a signed `download_url` (`application/x-ndjson`) | one object per line; the same bytes under either name |
+| `xlsx` | a signed `download_url` | one sheet, `data`, with a header row; every text cell an inline string, never a formula |
+| `markdown` | the table itself in `export.text` | the first rows, up to 500 and 64 KiB, cells cut at 2,000 characters; `export.truncated` says when rows were left out, and a first row over 64 KiB is a 413, not charged |
+
+```json
+{"export": {"format": "csv", "filename": "sales.csv", "media_type": "text/csv; charset=utf-8",
+  "rows": 6, "size_bytes": 222, "sha256": "052b57a9…", "expires_at": "…",
+  "download_url": "https://…/v1/artifacts/<id>/sales.csv?exp=…&sig=…",
+  "provenance": {"manifest": {"filename": "sales.csv", "…": "…"}, "…": "…"}, "notes": []}}
+```
+
+An export file is an output like the Parquet: it is deleted if the call is not paid, it becomes
+unreachable the same second as the Parquet (`expires_at`), it counts against the stored-output
+budget, and it carries a provenance signature of its own (inline Markdown is not signed). It has
+no `id` of its own to pass on: give `artifact.id` to inspect, preview and query. `export.notes`
+lists everything the export writes differently from the Parquet, decided per column: in JSON,
+NaN and infinity are `null` (JSON has neither), an integer column past ±(2^53 − 1) is text, and
+a decimal of more than 15 significant digits is text of its exact digits; in Excel, integers of
+16 digits or more, decimals of more than 15 significant digits and dates outside 1900-9999 are
+text, an instant is its UTC wall time, and NaN is the text `nan`; in CSV, values that a
+spreadsheet would run as formulas (starting with `=`, `+`, `-` or `@`) are counted, never
+rewritten: exact values are the product, so ask for `xlsx` to open it in Excel. SPSS, Stata and
+SAS labels stay in the Parquet's metadata; with `value_labels` `both` or `apply` the export holds
+the label text.
+
 ## Limits and errors
 
 A failed call is never charged: every refusal is HTTP ≥ 400 (or an MCP `isError` result) with
@@ -291,9 +332,9 @@ a `code`, a `message` and a `hint`. A call that can only fail, decided from the 
 is refused before any price is quoted: a body or arguments that fail the schema, not exactly one
 input, `content_base64` that decodes to no file (or, for inspect, preview and query, to no
 Parquet file), an upload whose file part is empty, an MCP argument the tool does not take, a
-URL that can never be fetched, or SQL of up to 256 characters that is not one `SELECT` (400
-`invalid_request`, 422 `invalid_input`, 422 `url_not_allowed` or 400 `query_rejected`, or an
-MCP error result; the full list is in the
+body field sent in the query string, a URL that can never be fetched, or SQL of up to 256
+characters that is not one `SELECT` (400 `invalid_request`, 422 `invalid_input`, 422
+`url_not_allowed` or 400 `query_rejected`, or an MCP error result; the full list is in the
 [agents guide](docs/agents-guide.md#6-handle-errors)). The defaults, which an operator can change:
 
 | limit | default | setting | over it |
@@ -303,6 +344,7 @@ MCP error result; the full list is in the
 | memory per job | 700 MB, counting its resident memory plus its temporary files | `AIMART_JOB_MEMORY_LIMIT_MB` | 413 `input_too_large` ("The job exceeded its memory budget") |
 | stored outputs | 512 MiB for all outputs together (256 MiB on the Cloud Run deploy without a bucket) | `AIMART_ARTIFACT_MAX_TOTAL_BYTES` | 413 for one output larger than the whole budget; 503 `busy` while the space is held by outputs that have not expired (kept until their `expires_at`) or outputs still settling; the hint says when to retry |
 | preview and query results | 500 preview rows, 1,000 query rows, cells cut to 2,000 characters, 64 MB in all | `AIMART_MAX_PREVIEW_ROWS`, `AIMART_MAX_QUERY_ROWS`, `AIMART_MAX_CELL_CHARS` | more rows: `truncated: true`; over 64 MB: 413 |
+| convert's export (`output_format`) | 64 MB a file; an xlsx 500,000 cells, and an Excel sheet's 1,048,575 rows below the header and 16,384 columns | `AIMART_MAX_EXPORT_BYTES`, `AIMART_MAX_EXPORT_XLSX_CELLS` | 413 `input_too_large`, unpaid, with nothing stored |
 | time | 120 s to convert, 15 s to inspect, preview or query | `AIMART_CONVERT_TIMEOUT_S`, `AIMART_QUERY_TIMEOUT_S` | 504 `timeout` |
 | downloads | 60 s of downloading for all of a call's `url` inputs together | `AIMART_FETCH_TIMEOUT_S` | 422 `fetch_failed` |
 | concurrency | 2 jobs; a call waits for a free one as long as its payment window leaves it (60 s to convert, 165 s to inspect or preview, 160 s to query), with up to 4 calls per job waiting | `AIMART_MAX_CONCURRENT_JOBS`, `AIMART_QUEUE_WAIT_S` | 503 `busy` |
@@ -371,7 +413,10 @@ Every artifact the hosted service produces carries a `provenance` block: a manif
 (`artifact_id`, `sha256`, `size_bytes`, `filename`, `operation`, `created_at`, `service`,
 `version`), an **ML-DSA-65** signature (NIST FIPS 204, a post-quantum signature scheme), and a
 `public_key_url`. Signing proves the file came unaltered from this service. It does not prove
-the data is correct.
+the data is correct. A convert's export file (`export.provenance`) is signed with a manifest of
+its own, the same eight keys naming that file (`artifact_id` is the export's stored id), and
+verifies the same way; the Parquet's manifest does not change. A Markdown export comes inline
+in the response and is not signed.
 
 To verify:
 

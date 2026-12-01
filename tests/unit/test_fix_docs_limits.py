@@ -54,6 +54,8 @@ def test_readme_limits_table_shows_the_defaults(make_settings: Callable[..., Set
     table = _limits_table()
     settings = make_settings()
     documented = {env for _, envs in table for env in envs}
+    # convert's output_format added the export caps (64 MB a file, 500,000 xlsx cells): their
+    # row must show the defaults too. The set held the six settings above them before.
     assert {
         "AIMART_MAX_INPUT_BYTES",
         "AIMART_MAX_DECOMPRESSED_BYTES",
@@ -61,6 +63,8 @@ def test_readme_limits_table_shows_the_defaults(make_settings: Callable[..., Set
         "AIMART_CONVERT_TIMEOUT_S",
         "AIMART_JOB_MEMORY_LIMIT_MB",
         "AIMART_MAX_CONCURRENT_JOBS",
+        "AIMART_MAX_EXPORT_BYTES",
+        "AIMART_MAX_EXPORT_XLSX_CELLS",
     } <= documented
     for default, envs in table:
         assert envs, default

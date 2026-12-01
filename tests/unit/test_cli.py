@@ -79,6 +79,31 @@ def test_convert_defaults_to_a_file_next_to_the_input(
     )
 
 
+def test_convert_writes_an_export_beside_the_parquet(
+    cli_env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src = kit.write(cli_env / "data" / "sales.csv", CSV)
+    out = cli_env / "out" / "clean.parquet"
+    assert main(["convert", str(src), "-o", str(out), "--output-format", "xlsx"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["artifact"]["path"] == str(out)
+    assert result["export"]["path"] == str(cli_env / "out" / "clean.xlsx")
+    assert (cli_env / "out" / "clean.xlsx").is_file()
+    assert main(["convert", str(src), "--output-format", "markdown"]) == 0
+    text = json.loads(capsys.readouterr().out)["export"]["text"]
+    assert text.splitlines()[0] == "| id | amount | when |"
+
+
+def test_convert_refuses_a_format_it_does_not_write(
+    cli_env: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src = kit.write(cli_env / "sales.csv", CSV)
+    with pytest.raises(SystemExit) as info:
+        main(["convert", str(src), "--output-format", "pdf"])
+    assert info.value.code == 2  # argparse's usage error, the CLI's "your input was bad"
+    assert "invalid choice: 'pdf'" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("make_input", "code"),
     [

@@ -22,10 +22,12 @@ class FakeBlob:
         self.metadata: dict[str, str] | None = None
         self.data: bytes | None = None
         self.time_created: dt.datetime | None = None
+        self.content_type: str | None = None  # what GCS serves a signed link with
 
     def upload_from_filename(self, filename: str, content_type: str | None = None) -> None:
         if self.bucket.fail_uploads:
             raise ConnectionError("gcs unreachable")
+        self.content_type = content_type
         with open(filename, "rb") as fh:  # noqa: PTH123 - mirrors the GCS client signature
             self._store(fh.read())
 

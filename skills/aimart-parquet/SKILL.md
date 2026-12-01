@@ -1,12 +1,13 @@
 ---
 name: aimart-parquet
-description: "Convert messy CSV, TSV, JSON, Excel, SPSS, Stata, SAS or digital-PDF tables into clean typed Parquet, then inspect, preview or run read-only DuckDB SQL over them, paying per call in USDC on Base with x402 (from $0.002). Use when a task needs a data file cleaned, typed, converted to Parquet or queried with SQL, and the agent can pay with a Coinbase or Circle wallet or an x402 client."
+description: "Convert messy CSV, TSV, JSON, Excel, SPSS, Stata, SAS or digital-PDF tables into clean typed Parquet (and, on request, CSV, JSON, NDJSON, Excel or Markdown), then inspect, preview or run read-only DuckDB SQL over them, paying per call in USDC on Base with x402 (from $0.002). Use when a task needs a data file cleaned, typed, converted to Parquet, CSV, JSON or Excel, or queried with SQL, and the agent can pay with a Coinbase or Circle wallet or an x402 client."
 ---
 
 # AImart Parquet
 
 A pay-per-call service: send a data file (by URL or base64), get back a clean, typed, zstd
-Parquet artifact and a schema report, then ask questions of it in SQL. No account and no API
+Parquet artifact and a schema report (and, if you ask, the cleaned table as CSV, JSON, NDJSON,
+Excel or Markdown too), then ask questions of it in SQL. No account and no API
 key: each call is paid in USDC on Base mainnet with x402 v2.
 
 Service: `https://balogvn--aimart-parquet.us-east.modal.run`
@@ -28,7 +29,7 @@ Service: `https://balogvn--aimart-parquet.us-east.modal.run`
 | call | body | price |
 |---|---|---|
 | `POST /v1/convert` | `{"url": "https://.../file.csv"}` or `{"content_base64": "...", "filename": "file.csv"}` | $0.02 |
-| `POST /v1/convert/upload` | multipart: `file`, optional `options` (JSON string) | $0.02 |
+| `POST /v1/convert/upload` | multipart: `file`, optional `options` (JSON string) and `output_format`, sent before `file` | $0.02 |
 | `POST /v1/inspect` | `{"artifact_id": "..."}` or `{"url": "https://.../file.parquet"}` | $0.002 |
 | `POST /v1/preview` | `{"artifact_id": "...", "limit": 20}` (`limit` up to 500; `format`: json, markdown or csv) | $0.002 |
 | `POST /v1/query` | `{"artifact_id": "...", "sql": "SELECT ... FROM data ..."}` | $0.005 |
@@ -36,6 +37,12 @@ Service: `https://balogvn--aimart-parquet.us-east.modal.run`
 - Convert returns `artifact.id`, `artifact.download_url` (signed) and `artifact.expires_at`
   (one hour), plus `report` (rows, columns and types). Pass `artifact_id` to the other calls
   instead of re-sending the file.
+- Need the cleaned table as a file the user can open? Add `"output_format": "csv"` (or `json`,
+  `ndjson`, `jsonl`, `xlsx`, `markdown`) to the convert body, at no extra cost. The result gains
+  `export`: a second signed `download_url` (files up to 64 MB, xlsx up to 500,000 cells), or for
+  `markdown` the table itself in `export.text` (up to 500 rows). `export.notes` says what it
+  writes differently (NaN as null in JSON, large integers as text). The other calls still take
+  `artifact.id`, the Parquet.
 - Query takes one read-only `SELECT` over table `data`. Join up to 7 more artifacts with
   `"tables": {"orders": {"artifact_id": "..."}}`. Results are `columns` and `rows` (lists in
   column order); `truncated: true` means aggregate in SQL instead of paging.

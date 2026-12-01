@@ -117,6 +117,26 @@ class Settings(BaseSettings):
         ),
     )
     max_json_repair_bytes: int = 5 * 1024 * 1024
+    max_export_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        ge=1,
+        description=(
+            "Bytes a convert's export file (output_format csv, json, ndjson, jsonl or xlsx) may "
+            "take; past it the call fails with 413 input_too_large, unpaid. Exports are kept "
+            "until they expire, like the Parquet, and the readers measured them at 3x to 31x "
+            "its size: 64 MB holds one call to 1/16 of Modal's 1 GiB of stored outputs."
+        ),
+    )
+    max_export_xlsx_cells: int = Field(
+        default=500_000,
+        ge=1,
+        description=(
+            "Cells (rows x columns) an xlsx export may hold; past it the call fails with 413 "
+            "input_too_large, unpaid, before the export is written. openpyxl wrote 500,000 "
+            "cells in about 3 s on one laptop core, and Modal reserves a quarter of a core: "
+            "measure there before raising it."
+        ),
+    )
     max_preview_rows: int = 500
     max_query_rows: int = 1000
     max_cell_chars: int = 2000

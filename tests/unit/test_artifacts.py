@@ -262,6 +262,8 @@ def test_gcs_put_uploads_with_metadata(tmp_path: Path) -> None:
     blob = client.buckets["aimart-test"].blobs[f"artifacts/{art.id}/data.parquet"]
     assert blob.data == b"bytes!"
     assert blob.content_type == "application/vnd.apache.parquet"
+    # The record gained media_type when convert learned output_format: a convert's export is an
+    # artifact too, served by GCS under its own content type. This dict had six keys before.
     assert blob.metadata == {
         "id": art.id,
         "filename": "s.parquet",
@@ -269,6 +271,7 @@ def test_gcs_put_uploads_with_metadata(tmp_path: Path) -> None:
         "sha256": art.sha256,
         "created_at": str(art.created_at),
         "expires_at": str(art.expires_at),
+        "media_type": "application/vnd.apache.parquet",
     }
 
 

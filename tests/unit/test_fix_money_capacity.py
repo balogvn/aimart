@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -153,9 +153,11 @@ def test_an_output_makes_room_before_it_is_stored(tmp_path: Path, clock: list[fl
     peaks: list[int] = []
     real = store._store_local
 
-    def measured(src: Path, filename: str) -> artifacts.Artifact:
+    # Forwards **kwargs: put() passes the record's media_type and expires_at since convert's
+    # output_format, and the wrapper took (src, filename) only.
+    def measured(src: Path, filename: str, **kwargs: Any) -> artifacts.Artifact:
         peaks.append(sum(on_disk(store).values()) + src.stat().st_size)
-        return real(src, filename)
+        return real(src, filename, **kwargs)
 
     store._store_local = measured  # type: ignore[method-assign]
     with track_puts():

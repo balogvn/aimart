@@ -29,13 +29,17 @@ from aimart_parquet.api.schemas import (
     NamedKeys,
     TableName,
 )
+from aimart_parquet.artifacts import PARQUET_MIME
 from aimart_parquet.config import Settings
 from aimart_parquet.demand import CapabilityAck, CapabilityRequest
+from aimart_parquet.engine.export import MAX_MARKDOWN_BYTES
 from aimart_parquet.engine.models import (
+    OUTPUT_FORMAT_DESCRIPTION,
     ConvertOptions,
     ConvertResult,
     DuckText,
     InspectResult,
+    OutputFormatName,
     TabularResult,
 )
 from aimart_parquet.errors import AimartError, InvalidRequest
@@ -48,15 +52,15 @@ from aimart_parquet.quantum.models import (
 )
 from aimart_parquet.service import Service, SourceRef, inputs_among, internal_error
 
-PARQUET_MIME = "application/vnd.apache.parquet"
-
 INSTRUCTIONS = """\
 Turns messy tabular files into clean, typed, compressed Parquet, then lets you look inside \
 without reading everything.
 
 Typical flow: convert_to_parquet (returns an artifact_id and a schema report) -> \
 inspect_parquet or preview_parquet to look -> query_parquet to answer questions with SQL. \
-Pass the artifact_id between calls instead of re-sending the file.
+Pass the artifact_id between calls instead of re-sending the file. To get the cleaned table \
+back as CSV, JSON, NDJSON, Excel or Markdown as well, pass output_format to \
+convert_to_parquet (same price).
 
 Inputs: a public http(s) `url` (best for large files), `content_base64` plus `filename` \
 (small files, under ~3 MB; convert_to_parquet only), or the `artifact_id` of a file converted \
@@ -93,6 +97,7 @@ ArtifactArg = Annotated[
         pattern=ARTIFACT_ID_PATTERN,
     ),
 ]
+OutputFormatArg = Annotated[OutputFormatName | None, Field(description=OUTPUT_FORMAT_DESCRIPTION)]
 ConvertArtifactArg = Annotated[
     str | None,
     Field(
@@ -278,7 +283,7 @@ def build_mcp(
     server = MCPServer(
         name="aimart-parquet",
         title="AImart Parquet",
-        description="Convert messy CSV/JSON/Excel/SPSS/Stata/SAS files to clean Parquet; inspect, preview and query them.",
+        description="Convert messy CSV/JSON/Excel/SPSS/Stata/SAS files and PDF tables to clean Parquet (and, on request, CSV, JSON, Excel or Markdown); inspect, preview and query them.",
         instructions=INSTRUCTIONS,
         version=__version__,
         website_url="https://github.com/balogvn/aimart",
@@ -304,6 +309,19 @@ def build_mcp(
                     description="Converted Parquet file (signed link, expires with the artifact).",
                 )
             )
+        export = result.export
+        if export is not None and export.download_url:  # after the Parquet's: links[0] stays it
+            extra.append(
+                ResourceLink(
+                    type="resource_link",
+                    name=export.filename,
+                    uri=export.download_url,
+                    mime_type=export.media_type,
+                    size=export.size_bytes,
+                    description=f"The table as {export.format} (signed link, expires with the "
+                    "Parquet).",
+                )
+            )
         return _ok(result, extra)
 
     convert_description = f"""Convert a messy data file into clean, typed, zstd-compressed Parquet.
@@ -317,7 +335,12 @@ labels; and can validate against an expected_schema.
 
 Returns an artifact_id (pass it to inspect_parquet / preview_parquet / query_parquet), a \
 download link, and a per-column report: type, null count, values that did not fit the chosen \
-type, and warnings. {note(settings.price_convert)}"""
+type, and warnings. With output_format (csv, json, ndjson, jsonl, xlsx or markdown) it also \
+returns the cleaned table in that format as `export`: a second signed download link (locally, \
+a file beside the Parquet), or for markdown the table itself in export.text (the first {settings.max_preview_rows} rows that fit \
+{MAX_MARKDOWN_BYTES // 1024} KiB). An export file may be {settings.max_export_bytes // 2**20} MB, \
+and an xlsx {settings.max_export_xlsx_cells:,} cells; over that the call fails unpaid. \
+{note(settings.price_convert)}"""
 
     if local_mode:
 
@@ -342,6 +365,7 @@ type, and warnings. {note(settings.price_convert)}"""
                 Field(description="Where to write the .parquet file. Default: next to the input."),
             ] = None,
             options: ConvertOptions | None = None,
+            output_format: OutputFormatArg = None,
         ) -> Annotated[CallToolResult, ConvertResult]:
             src = SourceRef(
                 path=path,
@@ -350,7 +374,7 @@ type, and warnings. {note(settings.price_convert)}"""
                 filename=filename,
                 takes=LOCAL_CONVERT_INPUTS,
             )
-            return await _guard(lambda: _convert(src, options, output_path))
+            return await _guard(lambda: _convert(src, options, output_path, output_format))
 
     else:
 
@@ -371,6 +395,7 @@ type, and warnings. {note(settings.price_convert)}"""
             artifact_id: ConvertArtifactArg = None,
             filename: NameArg = None,
             options: ConvertOptions | None = None,
+            output_format: OutputFormatArg = None,
         ) -> Annotated[CallToolResult, ConvertResult]:
             # artifact_id as REST /v1/convert takes it. Without it the SDK dropped the argument:
             # the call was quoted, and the paid retry verified and then refused "got 0 (none)".
@@ -381,12 +406,20 @@ type, and warnings. {note(settings.price_convert)}"""
                 filename=filename,
                 takes=REMOTE_CONVERT_INPUTS,
             )
-            return await _guard(lambda: _convert(src, options, None))
+            return await _guard(lambda: _convert(src, options, None, output_format))
 
     async def _convert(
-        src: SourceRef, options: ConvertOptions | None, output_path: str | None
+        src: SourceRef,
+        options: ConvertOptions | None,
+        output_path: str | None,
+        output_format: OutputFormatName | None,
     ) -> CallToolResult:
-        result = await service.convert(src, options or ConvertOptions(), output_path=output_path)
+        result = await service.convert(
+            src,
+            options or ConvertOptions(),
+            output_path=output_path,
+            output_format=output_format,
+        )
         return convert_result(result)
 
     inspect_description = f"""Describe a Parquet file from its footer without reading rows: row count, \
