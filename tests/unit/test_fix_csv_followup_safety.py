@@ -208,13 +208,26 @@ def test_no_layout_loses_a_row(tmp_path: Path, seed: int) -> None:
 
 
 # --------------------------------------------- CS1: a gzip of many members, a second check
-def _best(run: Callable[[], object], times: int = 3) -> float:
-    took = []
-    for _ in range(times):
-        started = time.perf_counter()
-        run()
-        took.append(time.perf_counter() - started)
-    return min(took)
+def _best_of_each(
+    first: Callable[[], object], second: Callable[[], object], times: int = 5
+) -> tuple[float, float]:
+    """The best of ``times`` timings of each, taken in turns: first, second, second, first, ...
+
+    Timing one side three times and then the other compared two stretches of time: on a shared
+    runner a slow stretch made a gzip's conversion 1.58x its twin's, over the 1.5x allowed, with
+    nothing changed in the code (main, macos-latest, 2026-12-01). In turns, a slow stretch slows
+    both sides and each side's best comes from the same stretches; the order alternates, so that
+    neither side always runs in what the other left warm. A real regression slows every run of
+    its side: 4510071's were 2.4x and 2.5-3x.
+    """
+    runs = (first, second)
+    took: tuple[list[float], list[float]] = ([], [])
+    for turn in range(times):
+        for side in (0, 1) if turn % 2 == 0 else (1, 0):
+            started = time.perf_counter()
+            runs[side]()
+            took[side].append(time.perf_counter() - started)
+    return min(took[0]), min(took[1])
 
 
 @pytest.mark.parametrize("layout", ["one-member", "one-member-per-line"])
@@ -242,7 +255,7 @@ def test_the_check_costs_what_pythons_gzip_module_takes_to_read_the_file(
             while fh.read(_MB):
                 pass
 
-    took, python_took = _best(check), _best(python)
+    took, python_took = _best_of_each(check, python)
     assert took < 1.5 * python_took, (took, python_took)
 
 
@@ -251,11 +264,14 @@ def test_a_gzip_of_many_members_converts_as_fast_as_at_d83c738(tmp_path: Path, l
     # 4510071 converted these 2.5-3x slower than their twins, which take d83c738's path (the
     # header is FCOMMENT, which DuckDB refuses, so Python unpacks the file).
     data, twin = _line_members(9_000, last=last), _as_at_d83c738(9_000, last=last)
-    read: list[kit.Converted] = []
-    here = _best(lambda: read.append(kit.convert_bytes(tmp_path, "lines.csv.gz", data)))
-    there = _best(lambda: read.append(kit.convert_bytes(tmp_path, "lines.csv.gz", twin)))
-    assert read[0].rows == read[-1].rows
-    assert read[0].report.rows == 9_000 + bool(last)
+    mine: list[kit.Converted] = []
+    twins: list[kit.Converted] = []
+    here, there = _best_of_each(
+        lambda: mine.append(kit.convert_bytes(tmp_path, "lines.csv.gz", data)),
+        lambda: twins.append(kit.convert_bytes(tmp_path, "lines.csv.gz", twin)),
+    )
+    assert mine[0].rows == twins[0].rows
+    assert mine[0].report.rows == 9_000 + bool(last)
     assert here < 1.5 * there, (here, there)
 
 
