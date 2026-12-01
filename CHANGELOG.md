@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0](https://github.com/balogvn/aimart/compare/v0.2.0...v0.3.0) (2026-12-01)
+
+
+### Features
+
+* convert can also return the cleaned table as CSV, JSON, NDJSON, Excel or Markdown ([61265f0](https://github.com/balogvn/aimart/commit/61265f0ed45543be69ee88b88b5d136f2621f77f))
+* convert can also return the cleaned table as CSV, JSON, NDJSON, Excel or Markdown ([c90a969](https://github.com/balogvn/aimart/commit/c90a9695edce6ff742d0e46d485a47bf477f2929))
+
+
+### Bug fixes
+
+* **docker:** Bump astral-sh/uv from 0.13.7 to 0.13.9 in the docker-base-images group across 1 directory ([dfc7ad0](https://github.com/balogvn/aimart/commit/dfc7ad0e3c08eb91741285578469cf34b36bb329))
+* export wide tables without quadratic planning, and refuse what output_format cannot deliver ([739e3da](https://github.com/balogvn/aimart/commit/739e3daa37c97d76a8d0b7d38dc8f44de17fdf6c))
+
+
+### Documentation
+
+* link the published Apify Store page ([20fcfbd](https://github.com/balogvn/aimart/commit/20fcfbd475f8c4bf91b30cdf2fe2bf07071496c5))
+* record the CDP Bazaar listing and the first real-money calls to every route ([4d8898b](https://github.com/balogvn/aimart/commit/4d8898b2706f6805f4e793d3f21366eb5d266a27))
+* record the CDP Bazaar listing and the first real-money calls to every route ([437ec19](https://github.com/balogvn/aimart/commit/437ec192f1e9bf4de13402c9a07394e8b7afb6e0))
+
 ## [0.2.0](https://github.com/balogvn/aimart/compare/v0.1.4...v0.2.0) (2026-11-26)
 
 
