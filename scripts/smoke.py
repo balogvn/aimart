@@ -307,24 +307,52 @@ def check_paid_route(
 
 
 # ------------------------------------------------------------------------------- REST checks
-def wait_healthy(client: httpx.Client, base: str, wait_s: float) -> dict[str, Any] | None:
-    """Scale-to-zero hosts cold-start on the first request: give them time, then give up."""
+IN_A_ROW = 3  # answers from the expected version, one after another, before checks start
+
+
+def wait_healthy(
+    client: httpx.Client, base: str, wait_s: float, version: str | None = None
+) -> dict[str, Any] | None:
+    """Wait for /health: a scale-to-zero host cold-starts on the first request, and right after
+    a deploy the old container answers until the new one takes over.
+
+    With ``version``, wait until /health reports it ``IN_A_ROW`` times in a row. The first
+    healthy answer used to be taken: 0.2.0's release smoke (2026-11-26) read the old version
+    and failed, though 0.2.0 served every request a minute later. Never seen within
+    ``wait_s``: the last healthy answer is returned, so the version check after it fails
+    naming the version that answered.
+    """
     deadline = time.monotonic() + wait_s
-    delay, last = 2.0, "no response"
+    delay, last, healthy, in_a_row = 2.0, "no response", None, 0
     while True:
         try:
             r = client.get(f"{base}/health")
             if r.status_code == 200:
                 body: dict[str, Any] = r.json()
-                return body
-            last = f"HTTP {r.status_code}"
+                if version is None:
+                    return body
+                healthy = body
+                in_a_row = in_a_row + 1 if body.get("version") == version else 0
+                if in_a_row >= IN_A_ROW:
+                    return body
+                last = f"version {body.get('version')}"
+            else:
+                last = f"HTTP {r.status_code}"
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
             last = f"{type(exc).__name__}: {exc}"
         if time.monotonic() + delay > deadline:
+            if healthy is not None:
+                print(
+                    f"NOTE  {base}/health did not report {version} {IN_A_ROW} times in a row "
+                    f"within {wait_s:.0f}s ({last})",
+                    flush=True,
+                )
+                return healthy
             print(f"FAIL  {base}/health not healthy within {wait_s:.0f}s ({last})", flush=True)
             return None
         time.sleep(delay)
-        delay = min(delay * 1.5, 15.0)
+        # Once the expected version answers, confirm it quickly; until then, back off.
+        delay = 1.0 if in_a_row else min(delay * 1.5, 15.0)
 
 
 def check_pricing(client: httpx.Client, base: str, expect: Expect, report: Report) -> list[Any]:
@@ -629,7 +657,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="Skip MCP: a tagged-revision URL fails the server's Host allow-list by design.",
     )
-    p.add_argument("--wait", type=float, default=120.0, help="Seconds to wait for /health")
+    p.add_argument(
+        "--wait",
+        type=float,
+        default=120.0,
+        help="Seconds to wait for /health (and, with --expect-version, for that version to serve)",
+    )
     p.add_argument("--timeout", type=float, default=30.0, help="Per-request timeout, seconds")
     return p.parse_args(argv)
 
@@ -671,7 +704,7 @@ def build_expect(args: argparse.Namespace) -> Expect:
 
 def run(client: httpx.Client, base: str, args: argparse.Namespace, expect: Expect) -> Report:
     report = Report()
-    health = wait_healthy(client, base, args.wait)
+    health = wait_healthy(client, base, args.wait, expect.version)
     if health is None:
         report.fail("/health never answered 200")
         return report
