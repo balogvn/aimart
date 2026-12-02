@@ -104,9 +104,19 @@ Module docstrings explain the why; read the one you are about to change.
   when the `quantum` extra is installed AND `AIMART_ENABLE_QUANTUM=true` (off by default; a buyer
   panel valued them at $0). `pricing.active_operations(settings)` decides. Spec:
   `docs/specs/quantum-premium.md`.
-- `demand.py`: demand signals. Unsupported file extensions are counted, and agents can describe
-  unmet needs via the free `request_capability` tool / `POST /v1/feedback`. Logged as
-  `demand_signal`; `GET /v1/demand` behind `AIMART_ADMIN_TOKEN`. This decides the roadmap.
+- `demand.py`: demand signals, which decide the roadmap: unsupported file extensions; the names,
+  never the values, of arguments, body fields, form parts and query parameters a paid call was
+  refused for before the quote (`unknown_arguments`, from `argument_checker`, `_body_check` and
+  `_upload_check`; at most 10 a call); a refused value of a format field only (`refused_value`:
+  `output_format`, `options.format`, preview/query `format`; lowercased, else "(other)"); what
+  each successful hosted convert returned (`output_format`, from `Service._convert`); and the
+  free `request_capability` tool / `POST /v1/feedback`. Every recorder is wrapped and never
+  raises (a failure is logged by type); a counter holds at most 500 keys, then "(other)". Logged
+  as `demand_signal`; `GET /v1/demand` behind `AIMART_ADMIN_TOKEN`, read with
+  `scripts/demand_report.py`. With a local store the report is kept across restarts in
+  `<artifact_dir>/.demand/state.json` (`artifacts.state_dir`; loaded at startup, saved
+  atomically at most every 5 s by the lifespan and at shutdown; request texts 30 days; an
+  unusable file starts afresh with one WARNING); with GCS it stays in memory.
 - `provenance.py`: ML-DSA-65 manifests and signatures for every hosted artifact.
 - `sources.py`: SSRF-safe URL fetch (validated IPs at connect time, re-checked redirects, port
   allow-list, size cap; spaces, controls and non-ASCII in a path, query or Location
@@ -130,7 +140,9 @@ Module docstrings explain the why; read the one you are about to change.
   (`MIN_RESIDENCY_S` is gone). On GCS eviction drops only the cache. A record carries its
   `media_type` (Parquet when absent: records 0.2.0 wrote), and every artifact's bytes are
   `<id>/data.parquet` whatever their type; `put(..., media_type=, expires_at=)` lets a convert's
-  export expire the same second as its Parquet.
+  export expire the same second as its Parquet. Every scan of the root goes through `_folders`,
+  which reads only artifact ids (`_ID`), so a dot-folder there (`.work`, the demand report's
+  `.demand` from `state_dir`) is never swept, evicted or counted against the budget.
 - `service.py`: `Service`, the **one** implementation of every operation, used by REST and MCP.
   `_job()` holds a job slot and `store.hold()` from before any input is fetched; all URL and
   base64 inputs of a call share one `max_input_bytes` budget; a queued call gives up when
@@ -187,7 +199,10 @@ Module docstrings explain the why; read the one you are about to change.
 - `cli.py`: `serve`, `mcp`, `convert`, `inspect`.
 
 Outside `src/`: `tests/` (`aimart_testkit.py` helpers, `unit/`, `integration/`, `quantum/`),
-`scripts/smoke.py` (live 402 decoder), `Dockerfile`, `.github/workflows/` (`ci.yml`,
+`scripts/smoke.py` (live 402 decoder), `scripts/demand_report.py` (the owner reads
+`GET /v1/demand` in plain English: stdlib only, Python 3.9 for macOS's own python3, the token
+from `AIMART_ADMIN_TOKEN`, the Keychain or a hidden prompt, never printed, never in an address,
+never sent on a redirect), `Dockerfile`, `.github/workflows/` (`ci.yml`,
 `codeql.yml`, `release.yml`, `deploy.yml`, `synthetic.yml`, `mutation.yml`, `scorecard.yml`,
 `claude-review.yml`, `deploy-modal.yml`), `deploy/` (Modal, the host: `modal_app.py` with the
 web function and the deploy's selftest, `modal-deploy.sh`, `modal_keys.py`; Cloud Run, the
@@ -780,6 +795,18 @@ on main too, which leaves its export less of the 60 s. Markdown cells (preview, 
 export) are not neutralized for GFM autolink literals: a bare URL, a 'www.' name or an e-mail
 address still renders as a link, and bidi controls (U+202A-U+202E, U+2066-U+2069) pass
 through; `markdown_cell` and the guide say so.
+Known gaps of the demand report kept on the Volume (0.4.0): during a deploy two containers
+overlap on one Volume and the last to save wins, so what the old one counted in its last
+seconds can be lost (its `demand_signal` log lines keep it); its final save relies on Modal
+running the ASGI lifespan's shutdown and committing the Volume after it, which no test here can
+show. Only the refusals decided before the quote are counted: a form part or field that
+FormPeek did not see (after the first 1 MiB), refused by the route after the verify, is not, and
+neither is anything on a deployment without payments, where those checks do not run.
+`refused_values` is keyed by field, so preview's and query's `format` share one key (the
+`demand_signal` line names the surface). `retention_policy()['logs']`, the published one-line
+summary, does not mention demand signals (it never did); `docs/privacy.md` lists them. The state
+file has a format version: a release that changes it makes an older one start the report afresh
+after a rollback, and overwrite the file.
 The docs read from main (SKILL.md, the recipes, README) are live at merge: merge, release and
 deploy together. Already broken before it, and filed apart: verify with `artifact_id` compares
 the stored record, not the bytes, though README, the guide, `verify_provenance` and `VerifyBody`

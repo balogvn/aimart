@@ -213,28 +213,41 @@ per result and never blocks anything.
 
 ### 8. Let real traffic decide the roadmap: demand signals
 
-Two free, zero-cost signals tell you what agents tried to buy that you do not sell yet:
+Free, zero-cost signals tell you what agents tried to buy that you do not sell yet:
 
 - **Unsupported formats.** Every conversion rejected for its file type logs the *extension*
   only (never the content or full name).
+- **Unknown arguments.** A paid call refused, before its price was quoted, for an argument, a
+  body field, a form part or a query parameter the service does not take there: the *names*
+  only, never what they held, by where they were sent (`mcp:convert_to_parquet`,
+  `rest:POST /v1/convert`, `form:POST /v1/convert/upload`, `query:POST /v1/convert`).
+- **Refused format values.** A value of `output_format`, `options.format`, or preview's and
+  query's `format` that no surface offers (`xml`, say), lowercased; anything that is not a
+  format name counts as "(other)".
+- **Export formats chosen.** What each successful conversion asked for besides the Parquet
+  ("parquet" for nothing more): the share of paid conversions that want each export.
 - **`request_capability`** (MCP tool) / **`POST /v1/feedback`** (REST). Its description invites
   any agent to say what it needed, the formats involved and the most it would pay per call.
 
-Both are logged as `demand_signal` lines. Without an admin token, those log lines are the
+Each is logged as a `demand_signal` line. Without an admin token, those log lines are the
 interface. On Modal (the hosted service) they are in the app's logs: modal.com, Apps,
-`aimart-parquet`, Logs, search for `demand_signal` (the Starter plan keeps a day of logs).
-`GET /v1/demand` cannot be switched on there yet: `deploy/modal_app.py` passes no
-`AIMART_ADMIN_TOKEN`. On Cloud Run, Cloud Logging keeps the lines under its free tier:
+`aimart-parquet`, Logs, search for `demand_signal` (the Starter plan keeps a day of logs). On
+Cloud Run, Cloud Logging keeps the lines under its free tier:
 
 ```bash
 gcloud logging read 'jsonPayload.msg="demand_signal"' --limit 100 --format json
 ```
 
 With `AIMART_ADMIN_TOKEN` set, `GET /v1/demand` with `Authorization: Bearer <token>` also
-returns the counters since the last restart (without it, the endpoint answers 404). On Cloud
-Run, `deploy.yml` overwrites the service's secrets on every deploy, so a token set by hand does
-not survive: name a Secret Manager secret in the GitHub variable `GCP_SECRET_ADMIN_TOKEN`
-(`deploy/setup-gcp.sh` creates one with `SECRET_ADMIN_TOKEN=aimart-admin-token`) and deploy
+returns the counts (without it, the endpoint answers 404), and
+`python3 scripts/demand_report.py <url>` prints them in plain English, taking the token from
+the macOS Keychain without showing it. On Modal the token is the production environment's
+secret `AIMART_ADMIN_TOKEN`, and the counts are kept on the artifact Volume across restarts and
+deploys (an agent's own words for 30 days). On Cloud Run they live in memory, from the
+instance's start, and `deploy.yml` overwrites the service's secrets on every deploy, so a token
+set by hand does not survive: name a Secret Manager secret in the GitHub variable
+`GCP_SECRET_ADMIN_TOKEN` (`deploy/setup-gcp.sh` creates one with
+`SECRET_ADMIN_TOKEN=aimart-admin-token`) and deploy
 ([deploy/README.md](../deploy/README.md#demand-report-get-v1demand)). After a few weeks live,
 build the most requested format or tool next.
 

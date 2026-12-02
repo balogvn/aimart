@@ -319,7 +319,9 @@ async def test_multipart_upload_over_the_input_limit_is_413(
         r = await h.http.post("/v1/convert/upload", files={"file": ("big.csv", big)})
     assert r.status_code == 413
     assert r.json()["error"]["code"] == "input_too_large"
-    leftovers = [p for p in settings.artifact_dir.iterdir() if p.name not in {".work"}]
+    # Besides the work root, the demand report's state folder, written at startup since 0.4.0
+    # (demand.py): neither holds a caller's bytes.
+    leftovers = [p for p in settings.artifact_dir.iterdir() if p.name not in {".work", ".demand"}]
     assert leftovers == []  # the spooled upload was cleaned up
 
 
@@ -426,7 +428,9 @@ async def test_streamed_body_over_limit_on_the_real_app_is_not_processed(
     )
     assert 400 <= r.status_code < 500, r.text
     assert "artifact" not in r.text
-    assert [p for p in free_app.settings.artifact_dir.iterdir() if p.name != ".work"] == []
+    root = free_app.settings.artifact_dir
+    # .demand: the demand report's state, written at startup since 0.4.0 (demand.py).
+    assert [p for p in root.iterdir() if p.name not in {".work", ".demand"}] == []
 
 
 async def test_streamed_body_over_limit_on_the_real_app_is_413(free_app: kit.AppHarness) -> None:

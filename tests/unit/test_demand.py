@@ -17,6 +17,9 @@ from aimart_parquet.demand import CapabilityRequest, DemandSignals, extension_of
         ("noext", "(none)"),
         ("x.reallylongextension", "(other)"),
         ("..\\evil.<script>", "(other)"),
+        # `^...$` with match: `$` also matched before a final line break, so a key with one
+        # passed (0.4.0 checks with fullmatch, as the report's other keys are).
+        ("a.xml\n", "(other)"),
     ],
 )
 def test_only_a_sanitized_extension_is_recorded(name: str | None, ext: str) -> None:

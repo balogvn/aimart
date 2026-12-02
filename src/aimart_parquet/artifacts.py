@@ -503,6 +503,8 @@ class LocalArtifactStore:
         self._remove(folder)
 
     def _folders(self) -> list[Path]:
+        """The artifacts on disk: the one scan of the root, which the sweep, the eviction and
+        the budget all go through. A dot-folder (``.work``, ``state_dir``'s) is never one."""
         return [p for p in self.root.iterdir() if p.is_dir() and _ID.match(p.name)]
 
     @staticmethod
@@ -756,6 +758,19 @@ class GcsArtifactStore(LocalArtifactStore):
                 "Could not create the download link.",
                 hint="Retry in a minute; you were not charged.",
             ) from exc
+
+
+def state_dir(store: ArtifactStore, name: str) -> Path | None:
+    """A folder for the service's own small state on a local store's disk: ``<root>/.<name>``.
+
+    Never taken for an artifact: every scan of the root goes through ``_folders``, which reads
+    only names an artifact id can have (``_ID``), and no id starts with a dot. On Modal the root
+    is the Volume, so the folder outlives the container. None for GCS, whose local folder is a
+    cache (on Cloud Run, the instance's memory).
+    """
+    if not isinstance(store, LocalArtifactStore) or isinstance(store, GcsArtifactStore):
+        return None
+    return store.root / f".{name}"
 
 
 def build_store(settings: Any) -> ArtifactStore:

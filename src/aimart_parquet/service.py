@@ -698,6 +698,11 @@ class Service:
                     "Hosted version (no install; signed provenance, works from any agent "
                     f"platform): {self.settings.hosted_url}"
                 )
+            if not self.local_mode:
+                # What converted calls choose ('parquet': no export), for the roadmap. Not in
+                # local mode, whose report nobody reads and whose stdio server logs INFO to the
+                # user's terminal. Never raises (demand.py).
+                self.demand.output_format(output_format)
             return ConvertResult(artifact=ref, report=report, export=export, hint=hint)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
