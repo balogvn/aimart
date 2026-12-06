@@ -230,6 +230,10 @@ def argument_checker(
     ``_INPUT_NAME``: it only names the input, and changes nothing a tool that does not take it
     reads. Refused, an agent carrying {artifact_id, filename} from its convert call into
     inspect_parquet, served and settled at 07fa450, was turned away before the quote.
+
+    The demand report (``service.demand``) counts the names refused, undeclared arguments and
+    undeclared option fields, and a refused format value; never another argument's value. The
+    access log cannot: it sees "/mcp 200" for every refusal.
     """
 
     def check(name: str, arguments: dict[str, Any]) -> CallToolResult | None:
@@ -243,6 +247,7 @@ def argument_checker(
             if key not in declared and value is not None and key not in _INPUT_NAME
         ]
         if unknown:
+            service.demand.unknown_arguments(f"mcp:{name}", unknown)
             return _err(
                 InvalidRequest(
                     f"{name} does not take {', '.join(unknown)}.",
@@ -252,6 +257,7 @@ def argument_checker(
         try:
             validated = tool.fn_metadata.validate_arguments(arguments)
         except ValidationError as exc:
+            service.demand.invalid_fields(f"mcp:{name}", exc, tool.parameters)
             text = f"Error executing tool {name}: {exc}"  # the SDK's wording for the same error
             return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
         try:

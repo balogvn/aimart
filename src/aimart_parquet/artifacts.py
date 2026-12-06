@@ -503,6 +503,10 @@ class LocalArtifactStore:
         self._remove(folder)
 
     def _folders(self) -> list[Path]:
+        """The artifacts on disk: the one scan of the root, which the sweep, the eviction and
+        the budget all go through. A dot-folder is never one, since no artifact id starts with
+        a dot: ``.work``, and on Modal the demand report's ``.demand`` (``Settings`` refuses a
+        ``demand_state_dir`` here that is not a dot-folder)."""
         return [p for p in self.root.iterdir() if p.is_dir() and _ID.match(p.name)]
 
     @staticmethod

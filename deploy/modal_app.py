@@ -23,7 +23,8 @@ Shape, mirroring the Cloud Run service (deploy.yml):
   final one at shutdown), so a download link outlives the container's scale-down. The Volume's
   version is the workspace's default: nothing here needs hard links on it.
   Each call's temporary files stay on the container's local disk (``AIMART_WORK_DIR``): only the
-  finished output is moved to the Volume.
+  finished output is moved to the Volume. The owner's demand report is kept there too
+  (``AIMART_DEMAND_STATE_DIR``, ``/artifacts/.demand``), so a deploy keeps it.
 * Modal answers a web request still running after ``HTTP_LIMIT_S`` with a 303 redirect, which a
   paying client must not see. ``RUNTIME_ENV`` keeps the longest paid call (queue wait, one fetch
   allowance, the operation, verify and settle) inside it, well inside the 300 s payment window;
@@ -67,6 +68,8 @@ MEMORY_LIMIT_MB = 2048
 # settle and send the response. Plain literals: tests read this dict without importing modal.
 RUNTIME_ENV = {
     "AIMART_ARTIFACT_DIR": "/artifacts",  # ARTIFACT_DIR, the Volume's mount
+    # The demand report, on the Volume: a deploy keeps it (demand.py). Never a local disk.
+    "AIMART_DEMAND_STATE_DIR": "/artifacts/.demand",
     "AIMART_WORK_DIR": "/tmp/aimart-work",  # noqa: S108 - the container's own local disk
     "AIMART_ARTIFACT_MAX_TOTAL_BYTES": "1073741824",  # 1 GiB: the Volume is not RAM (Cloud Run)
     "AIMART_CONVERT_TIMEOUT_S": "60",

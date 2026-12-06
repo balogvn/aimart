@@ -17,6 +17,11 @@ it would refuse from the body alone (``Service.check_input`` / ``check_query``).
 same through ``argument_checker``. The upload form's small fields are read for the same check
 by ``FormPeekMiddleware`` (``_form_check``), which sits outside the payment middleware so the
 file itself still streams to the route.
+
+Those refusals are what agents asked for and could not get, so each one is counted in the
+owner's demand report (``demand.py``): the names refused, and a refused format value, never
+another value. The report is kept in ``AIMART_DEMAND_STATE_DIR`` when the deployment names one
+(on Modal, the Volume), and saved by the lifespan.
 """
 
 from __future__ import annotations
@@ -66,9 +71,15 @@ from aimart_parquet.api.schemas import (
 )
 from aimart_parquet.artifacts import ArtifactStore, build_store
 from aimart_parquet.config import Settings, get_settings
-from aimart_parquet.demand import CapabilityAck, CapabilityRequest, DemandSignals
+from aimart_parquet.demand import (
+    SAVE_INTERVAL_S,
+    CapabilityAck,
+    CapabilityRequest,
+    DemandSignals,
+)
 from aimart_parquet.engine.models import (
     OUTPUT_FORMAT_DESCRIPTION,
+    OUTPUT_FORMATS,
     ConvertOptions,
     ConvertResult,
     ExportFormat,
@@ -155,23 +166,37 @@ def _form_routes(app: FastAPI) -> dict[tuple[str, str], list[tuple[str, bool]]]:
     return forms
 
 
-def _convert_options(options: str | None) -> ConvertOptions:
-    """The upload form's ``options`` field, as the route parses it (and the check before it)."""
+# Where a refusal before the quote was decided, as the demand report counts it (demand.py).
+_UPLOAD_FORM = f"form:POST {BY_KEY['convert_upload'].path}"
+
+
+def _convert_options(options: str | None, *, demand: DemandSignals | None = None) -> ConvertOptions:
+    """The upload form's ``options`` field, as the route parses it (and the check before it,
+    which passes ``demand`` to count the option names and the format value it refuses)."""
     try:
         return ConvertOptions.model_validate_json(options) if options else ConvertOptions()
     except ValidationError as exc:
+        problems = exc.errors(include_url=False)  # listed once: pydantic lists every problem
+        if demand is not None:
+            demand.invalid_fields(_UPLOAD_FORM, problems, ConvertOptions, prefix=("options",))
         # Without the input: a field's whole value used to come back in the hint (100 KB of an
         # encoding name), and it can be the caller's data.
-        problems = exc.errors(include_url=False, include_input=False)[:3]
-        raise InvalidRequest(
-            "options is not valid ConvertOptions JSON.", hint=str(problems)
-        ) from exc
+        shown = [{k: v for k, v in p.items() if k != "input"} for p in problems[:3]]
+        raise InvalidRequest("options is not valid ConvertOptions JSON.", hint=str(shown)) from exc
 
 
-def _output_format(value: str | None) -> ExportFormat | None:
+def _output_format(
+    value: str | None, *, demand: DemandSignals | None = None
+) -> ExportFormat | None:
     """The upload form's ``output_format`` field, as the route parses it (and the check before
-    it): plain text to FastAPI, so its values are checked here. Empty is omitted."""
-    return export_format(value or None)
+    it, which counts a refused value): plain text to FastAPI, so its values are checked here.
+    Empty is omitted."""
+    try:
+        return export_format(value or None)
+    except InvalidRequest:
+        if demand is not None:
+            demand.refused_value(_UPLOAD_FORM, "output_format", value, OUTPUT_FORMATS)
+        raise
 
 
 # The parts /v1/convert/upload reads. Any other was charged for and ignored: a probe that sent
@@ -180,10 +205,14 @@ def _output_format(value: str | None) -> ExportFormat | None:
 UPLOAD_PARTS = ("file", "options", "output_format")
 
 
-def _undeclared(names: Iterable[str]) -> InvalidRequest | None:
+def _undeclared(
+    names: Iterable[str], *, demand: DemandSignals | None = None
+) -> InvalidRequest | None:
     unknown = sorted(set(names) - set(UPLOAD_PARTS))
     if not unknown:
         return None
+    if demand is not None:
+        demand.unknown_arguments(_UPLOAD_FORM, unknown)
     shown = ", ".join(name[:64] for name in unknown[:10])
     return InvalidRequest(
         f"/v1/convert/upload does not take {shown}.",
@@ -191,7 +220,7 @@ def _undeclared(names: Iterable[str]) -> InvalidRequest | None:
     )
 
 
-def _upload_check(peek: FormPeek) -> None:
+def _upload_check(peek: FormPeek, demand: DemandSignals) -> None:
     """The upload route's form parts as it reads them: only the ones it declares, its
     ``output_format`` and ``options`` as it parses them, then what the reader of the upload's
     format (``options.format``, else what the start of its file and its filename make it)
@@ -200,9 +229,11 @@ def _upload_check(peek: FormPeek) -> None:
 
     Undeclared parts are refused only beside a ``file`` part. A form without one is how
     catalogs ask for the price (with a dummy file part of another name, as multipart needs a
-    file), and its paid retry is refused for the missing file before the verify anyway."""
+    file), and its paid retry is refused for the missing file before the verify anyway.
+
+    ``demand`` counts the names of undeclared parts and options, and a refused format value."""
     if "file" in peek.filenames or "file" in peek.files:
-        refusal = _undeclared([*peek.fields, *peek.files, *peek.filenames])
+        refusal = _undeclared([*peek.fields, *peek.files, *peek.filenames], demand=demand)
         if refusal is not None:
             raise refusal
         # A text field sent as a file part (with a filename) reaches the route as an
@@ -217,8 +248,8 @@ def _upload_check(peek: FormPeek) -> None:
                 hint=f"Send {'it as a plain form field' if one else 'them as plain form fields'}, "
                 "without a filename; you were not charged.",
             )
-    _output_format(peek.fields.get("output_format"))
-    options = _convert_options(peek.fields.get("options"))
+    _output_format(peek.fields.get("output_format"), demand=demand)
+    options = _convert_options(peek.fields.get("options"), demand=demand)
     Service.check_options(
         options,
         peek.starts.get("file"),
@@ -228,13 +259,13 @@ def _upload_check(peek: FormPeek) -> None:
 
 
 # What a form route would refuse from its fields (to FastAPI they are plain strings), by path.
-_FORM_CHECKS: dict[str, Callable[[FormPeek], None]] = {
+_FORM_CHECKS: dict[str, Callable[[FormPeek, DemandSignals], None]] = {
     BY_KEY["convert_upload"].path: _upload_check,
 }
 
 
 def _form_check(
-    app: FastAPI, paying: Callable[[Scope], bool]
+    app: FastAPI, paying: Callable[[Scope], bool], demand: DemandSignals
 ) -> tuple[tuple[str, ...], Callable[[Scope, FormPeek], JSONResponse | None]]:
     """The form paths, and what their routes would refuse, decided from ``FormPeekMiddleware``.
 
@@ -253,7 +284,7 @@ def _form_check(
         field_check = _FORM_CHECKS.get(scope["path"])
         if field_check is not None:
             try:
-                field_check(peek)
+                field_check(peek, demand)
             except AimartError as exc:
                 return JSONResponse(exc.to_dict(), status_code=exc.http_status)
         parts = forms.get((scope["method"], scope["path"]), [])
@@ -282,6 +313,9 @@ def _body_check(
     402. A form body is not read here: ``_form_check`` saw it already, before this middleware.
     A body that passes its schema is then ``precheck``-ed: what the service would refuse from
     the body alone (one input, a fetchable URL, a SELECT), as the same typed error.
+
+    The demand report (``service.demand``) counts the names of fields refused in the body or
+    in the query string, and a refused format value, never another field's value.
     """
     models: dict[tuple[str, str], type[BaseModel]] = {}
     forms = {key: [name for name, _ in parts] for key, parts in _form_routes(app).items()}
@@ -313,6 +347,9 @@ def _body_check(
         names, where = fields.get(key, (frozenset(), ""))
         misplaced = sorted(names.intersection(request.query_params))
         if misplaced:
+            service.demand.unknown_arguments(
+                f"query:{request.method} {request.url.path}", misplaced
+            )
             shown = " and ".join(misplaced[:10])
             refusal = InvalidRequest(
                 f"{request.url.path} reads {shown} from its {where}, not from the query string.",
@@ -366,7 +403,14 @@ def _body_check(
         try:
             body = model.model_validate(value, from_attributes=True)
         except ValidationError as exc:
-            return _invalid_body(cast("list[Mapping[str, Any]]", exc.errors(include_url=False)))
+            # Listed once, for the 400 and the report: pydantic builds every problem, inputs
+            # included, before one is read (a 13.9 MB body of 1,000,000 undeclared fields: 676
+            # ms, on the event loop; the report used to list them again, 590 ms more).
+            problems = cast("list[Mapping[str, Any]]", exc.errors(include_url=False))
+            service.demand.invalid_fields(
+                f"rest:{request.method} {request.url.path}", problems, model
+            )
+            return _invalid_body(problems)
         if isinstance(body, Prechecked):
             try:
                 body.precheck(service)
@@ -426,7 +470,10 @@ def create_app(
     signer = Signer.from_b64(
         settings.signing_key_mldsa.get_secret_value() if settings.signing_key_mldsa else None
     )
-    demand = DemandSignals()
+    # Kept on disk only where the deployment says the folder outlives the instance (Modal's
+    # Volume, from RUNTIME_ENV), so a deploy no longer empties the report. The store's type
+    # cannot tell: Cloud Run's local disk is the instance's memory, with a bucket or without.
+    demand = DemandSignals(settings.demand_state_dir)
     service = Service(settings, store, local_mode=False, signer=signer, demand=demand)
 
     def paid(key: str) -> dict[str, Any]:
@@ -466,19 +513,24 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        async with mcp.session_manager.run(), anyio.create_task_group() as tg:
-            tg.start_soon(_sweeper, store)
-            log.info(
-                "started",
-                extra={
-                    "version": __version__,
-                    "network_mode": settings.network_mode.value,
-                    "payments": bool(pay),
-                    "base_url": settings.public_base_url,
-                },
-            )
-            yield
-            tg.cancel_scope.cancel()
+        try:
+            async with mcp.session_manager.run(), anyio.create_task_group() as tg:
+                tg.start_soon(_sweeper, store)
+                if demand.persistent:
+                    tg.start_soon(_demand_saver, demand)
+                log.info(
+                    "started",
+                    extra={
+                        "version": __version__,
+                        "network_mode": settings.network_mode.value,
+                        "payments": bool(pay),
+                        "base_url": settings.public_base_url,
+                    },
+                )
+                yield
+                tg.cancel_scope.cancel()
+        finally:
+            demand.flush()  # what this container counted last, before a deploy replaces it
         if pay is not None:
             await pay.aclose()
 
@@ -703,7 +755,9 @@ def create_app(
         app.middleware("http")(
             pay.http_middleware(prevalidate=_body_check(app, service), store=store)
         )
-        form_paths, form_check = _form_check(app, lambda scope: carries_payment(Request(scope)))
+        form_paths, form_check = _form_check(
+            app, lambda scope: carries_payment(Request(scope)), demand
+        )
         # Added after the payment middleware, so it runs before it (and inside BodyLimit).
         app.add_middleware(FormPeekMiddleware, paths=form_paths, check=form_check)
 
@@ -745,6 +799,15 @@ def _openapi_with_guidance(app: FastAPI, settings: Settings) -> Callable[[], dic
         return app.openapi_schema
 
     return openapi
+
+
+async def _demand_saver(demand: DemandSignals) -> None:
+    """Save the demand report while it changes, at most every ``SAVE_INTERVAL_S``: a container
+    that stops without its shutdown (killed for memory, a host failure) loses only those
+    seconds, and the request path never waits on the file."""
+    while True:
+        await anyio.sleep(SAVE_INTERVAL_S)
+        await anyio.to_thread.run_sync(demand.flush)
 
 
 async def _sweeper(store: ArtifactStore) -> None:

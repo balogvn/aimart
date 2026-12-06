@@ -132,8 +132,10 @@ stopping a job), checks that Modal serves the app at `AIMART_PUBLIC_BASE_URL`, t
 the public URL as the Cloud Run deploy does. The first run usually stops at the address check:
 it prints the address Modal serves the app at; set `AIMART_PUBLIC_BASE_URL` and `PRODUCTION_URL`
 to it and run the workflow again (the service names itself by that address in every price quote
-and download link). When a step fails, the run prints what the app logged, without its access
-log (`deploy/modal-deploy.sh --logs`).
+and download link). When a step fails, the run prints the app's recent warnings, errors and
+crash output (`deploy/modal-deploy.sh --logs`), and nothing else: the run's log is public, so
+the access log, INFO lines, other libraries' lines and every `demand_signal` line (what agents
+wrote) stay in the app's **Logs** on modal.com.
 
 By hand: `modal token new` once, then
 `AIMART_PUBLIC_BASE_URL=https://<workspace>--aimart-parquet.modal.run AIMART_PAY_TO_EVM=0x... deploy/modal-deploy.sh`.
@@ -568,13 +570,21 @@ by default), so Cloud Logging indexes the fields.
 
 ### Demand report (`GET /v1/demand`)
 
-Demand signals (rejected file extensions, `request_capability` requests) are always logged as
-`demand_signal` lines; without a token, those log lines are the interface
-([docs/discovery.md](../docs/discovery.md)): on modal.com, open the app's **Logs** and search for
-`demand_signal`. The report holds what agents wrote, in their own words, so it stays private:
-never in a GitHub Actions log, which is public for this repository.
+The report says what agents tried to buy: the file types refused, the names of arguments the
+service does not take (never what they held), the format values it does not offer, which
+export formats the conversions that ran chose (paid or not: a conversion whose payment then
+failed is counted too), and what agents asked for in their own words through
+`request_capability`. Each signal is also logged as a `demand_signal` line; without a
+token, those log lines are the interface ([docs/discovery.md](../docs/discovery.md)): on
+modal.com, open the app's **Logs** and search for `demand_signal`. The report holds what agents
+wrote, in their own words, so it stays private: never in a GitHub Actions log, which is public
+for this repository.
 
-**On Modal**, to also serve the counters at `GET /v1/demand`:
+Since 0.4.0 the counts survive restarts and deploys: they are kept on the artifact Volume, in
+`/artifacts/.demand/state.json`, with what agents wrote for 30 days. Before, each deploy started
+them again (after 0.3.0's the report was empty).
+
+**On Modal**, to also serve the report at `GET /v1/demand`:
 
 1. On your Mac, in the Terminal app, make a random token, keep it in your Keychain and copy it,
    without it ever being shown:
@@ -588,14 +598,30 @@ never in a GitHub Actions log, which is public for this repository.
    `pbcopy < /dev/null`.
 3. Deploy (**Actions → Deploy to Modal → Run workflow**, or the next release). Its log says
    `admin token set: GET /v1/demand is on`, never the token.
-4. Read the report, with the token taken from the Keychain, not typed or shown:
+4. Read the report. In the Terminal app, go to your copy of this repository (`cd` to its folder,
+   then `git pull` for the latest version) and run:
+
+   ```sh
+   python3 scripts/demand_report.py https://<workspace>--aimart-parquet.us-east.modal.run
+   ```
+
+   It takes the token from the Keychain (macOS may ask you once to allow `security` to read
+   it), never shows it, and prints a summary in plain English: since when it has been counting,
+   then each list, most frequent first, and the latest requests, newest first. Without the
+   Keychain item it asks for the token at a hidden prompt (or reads `AIMART_ADMIN_TOKEN`). If it
+   says "the report is off on this server, or the token is wrong", the server answered 404: the
+   deploy had no `AIMART_ADMIN_TOKEN`, or the Keychain holds a different token.
+
+   The same report as raw JSON, with curl and the token taken from the Keychain, not typed or
+   shown:
 
    ```sh
    curl -s -H "Authorization: Bearer $(security find-generic-password -s aimart-admin-token -w)" https://<workspace>--aimart-parquet.us-east.modal.run/v1/demand | python3 -m json.tool
    ```
 
-   With one container kept running, the counters cover the time since the last deploy; each
-   deploy starts them again, and the `demand_signal` log lines keep the older ones.
+   The counts cover everything since `since`, across deploys. Two containers overlap briefly
+   during a deploy, and the last one to save wins: what the old one counted in its last seconds
+   can be missing (the `demand_signal` log lines still have it).
 
 **On Cloud Run**, to also serve the counters at `GET /v1/demand`:
 
@@ -604,15 +630,17 @@ never in a GitHub Actions log, which is public for this repository.
 2. `gh variable set GCP_SECRET_ADMIN_TOKEN --repo balogvn/aimart --body aimart-admin-token`.
 3. Deploy. `deploy.yml` then adds `AIMART_ADMIN_TOKEN=aimart-admin-token:latest` to the service's
    secrets; setting the variable by hand on the service would not survive the next deploy.
-4. Read it without echoing the token:
+4. Read it without echoing the token, with the script or as raw JSON:
 
    ```sh
+   AIMART_ADMIN_TOKEN="$(gcloud secrets versions access latest --secret aimart-admin-token --project "$PROJECT_ID")" python3 scripts/demand_report.py "$URL"
    TOKEN="$(gcloud secrets versions access latest --secret aimart-admin-token --project "$PROJECT_ID")"
    curl -s -H "Authorization: Bearer $TOKEN" "$URL/v1/demand"; unset TOKEN
    ```
 
-The counters cover the time since the instance started (one instance at most); the log lines
-cover everything Cloud Logging keeps. Without the token the endpoint answers 404.
+With the Cloud Storage store the report stays in memory: it covers the time since the instance
+started (one instance at most), and the log lines cover everything Cloud Logging keeps. Without
+the token the endpoint answers 404.
 
 ---
 
