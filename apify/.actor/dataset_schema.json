@@ -18,7 +18,7 @@
             "status": {
                 "type": "string",
                 "title": "Status",
-                "description": "converted: the Parquet is ready (and charged). failed: see error, not charged. skipped: the run's maximum charge was reached before this input, not charged.",
+                "description": "converted: the Parquet (and its export, when outputFormat asked for one) is ready, and charged. failed: see error, not charged. skipped: the run's maximum charge was reached before this input, or earlier failures used the run's time for failures; not charged.",
                 "enum": ["converted", "failed", "skipped"],
                 "example": "converted"
             },
@@ -73,6 +73,26 @@
                 "title": "Conversion report",
                 "description": "The full report: per-column types, null and rejected counts with examples, encoding, delimiter, sheets, warnings and token estimates."
             },
+            "export": {
+                "type": "object",
+                "title": "Export",
+                "description": "The table in the outputFormat asked for, beside the Parquet, at the same price; absent for Parquet only. A file (csv, json, ndjson, jsonl, xlsx): format, fileName, mediaType, rows, sizeBytes, sha256, key (in the run's key-value store, export-NNN-<name>) and url (its download link). markdown: format, mediaType, rows, text (the table) and truncated (true when rows were left out). notes: what the export writes differently from the Parquet.",
+                "properties": {
+                    "format": {"type": "string", "title": "Format", "description": "csv, json, ndjson, jsonl, xlsx or markdown."},
+                    "fileName": {"type": "string", "title": "File name", "description": "The Parquet's name with the export's extension."},
+                    "mediaType": {"type": "string", "title": "Content type"},
+                    "rows": {"type": "integer", "title": "Rows", "description": "Rows in the export: all of the table's, except in a truncated markdown table."},
+                    "sizeBytes": {"type": "integer", "title": "Size (bytes)"},
+                    "sha256": {"type": "string", "title": "SHA-256 of the export file"},
+                    "key": {"type": "string", "title": "Key-value store key"},
+                    "url": {"type": "string", "title": "Download link", "description": "Direct link to the export file; works without an Apify account for as long as the run's storage is kept."},
+                    "text": {"type": "string", "title": "Markdown table"},
+                    "truncated": {"type": "boolean", "title": "Rows left out", "description": "markdown only: true when the table holds fewer rows than the Parquet (up to 500 rows and 64 KiB fit)."},
+                    "notes": {"type": "array", "title": "Notes", "items": {"type": "string"}, "description": "What the export writes differently from the Parquet (NaN as null in JSON, large integers as text, labels it does not carry, ...)."}
+                },
+                "required": ["format", "mediaType", "rows", "notes"],
+                "example": {"format": "xlsx", "fileName": "sales.xlsx", "mediaType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "rows": 6, "sizeBytes": 5212, "sha256": "<sha256>", "key": "export-001-sales.xlsx", "url": "https://api.apify.com/v2/key-value-stores/<storeId>/records/export-001-sales.xlsx?signature=<signature>", "notes": []}
+            },
             "sql": {
                 "type": "string",
                 "title": "SQL",
@@ -91,13 +111,13 @@
             "error": {
                 "type": "object",
                 "title": "Error",
-                "description": "Why the input was not converted: code (e.g. fetch_failed, unsupported_format, invalid_input, input_too_large, charge_limit_reached, failure_budget_reached), message and hint (what to do next). Not charged.",
+                "description": "Why the input was not converted: code (e.g. fetch_failed, unsupported_format, invalid_input, input_too_large, charge_limit_reached, failure_budget_reached), message and hint (what to do next). An export that cannot be written fails the whole input the same way (e.g. input_too_large for an xlsx over 500,000 cells), and nothing is stored. Not charged.",
                 "example": {"code": "unsupported_format", "message": "Unrecognized file format.", "hint": "Pass options.format, or send one of the supported formats; you were not charged."}
             },
             "charged": {
                 "type": "array",
                 "title": "Events charged",
-                "description": "The pay-per-event events charged for this input: file-converted, and query-run when the query ran.",
+                "description": "The pay-per-event events charged for this input: file-converted (the Parquet and its export, one event), and query-run when the query ran.",
                 "example": ["file-converted", "query-run"]
             }
         },
@@ -106,9 +126,10 @@
     "views": {
         "overview": {
             "title": "Overview",
-            "description": "One row per input: what happened and where the Parquet file is.",
+            "description": "One row per input: what happened and where the Parquet file and its export are.",
             "transformation": {
-                "fields": ["index", "input", "status", "parquetUrl", "rows", "sourceFormat", "sizeBytes", "warnings", "error", "queryError", "charged"]
+                "fields": ["index", "input", "status", "parquetUrl", "export.url", "rows", "sourceFormat", "sizeBytes", "warnings", "error", "queryError", "charged"],
+                "flatten": ["export"]
             },
             "display": {
                 "component": "table",
@@ -117,6 +138,7 @@
                     "input": {"label": "Input", "format": "text"},
                     "status": {"label": "Status", "format": "text"},
                     "parquetUrl": {"label": "Parquet file", "format": "link"},
+                    "export.url": {"label": "Export file", "format": "link"},
                     "rows": {"label": "Rows", "format": "number"},
                     "sourceFormat": {"label": "Format", "format": "text"},
                     "sizeBytes": {"label": "Size (bytes)", "format": "number"},
@@ -141,6 +163,23 @@
                     "sql": {"label": "SQL", "format": "text"},
                     "query": {"label": "Result", "format": "object"},
                     "queryError": {"label": "Query error", "format": "object"}
+                }
+            }
+        },
+        "export": {
+            "title": "Exports",
+            "description": "The table of each converted file in the outputFormat asked for: its download link, or the Markdown table itself, with the notes.",
+            "transformation": {
+                "fields": ["index", "input", "status", "export", "error"]
+            },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "index": {"label": "#", "format": "number"},
+                    "input": {"label": "Input", "format": "text"},
+                    "status": {"label": "Status", "format": "text"},
+                    "export": {"label": "Export", "format": "object"},
+                    "error": {"label": "Error", "format": "object"}
                 }
             }
         }

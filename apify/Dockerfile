@@ -8,7 +8,7 @@ FROM apify/actor-python:3.13@sha256:134b21518882ef053a9f7b1b17f5d5246efc026cd9ef
 
 # Installed as root into the system site-packages, so the code the Actor runs as myuser is
 # read-only to it. --require-hashes: every package, dependencies included, is pinned to the
-# bytes in requirements.txt (aimart-parquet 0.1.2 from PyPI, the apify SDK 4.2.0).
+# bytes in requirements.txt (aimart-parquet 0.3.0 from PyPI, the apify SDK 4.2.1).
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --require-hashes --no-deps -r requirements.txt \
     && python -m pip check \

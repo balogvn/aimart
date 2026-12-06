@@ -1,12 +1,24 @@
 {
     "actorKeyValueStoreSchemaVersion": 1,
-    "title": "Converted Parquet files",
+    "title": "Converted Parquet files and their exports",
     "collections": {
         "parquet": {
             "title": "Parquet files",
             "description": "One zstd-compressed Parquet file per converted input, named parquet-NNN-<name>.parquet where NNN is the input's position in the run.",
             "keyPrefix": "parquet-",
             "contentTypes": ["application/vnd.apache.parquet"]
+        },
+        "exports": {
+            "title": "Export files",
+            "description": "The table of a converted input in the format asked for with outputFormat (csv, json, ndjson, jsonl or xlsx), named export-NNN-<name>.<extension> beside its parquet-NNN-<name>.parquet. A Markdown export is in the dataset item, never stored.",
+            "keyPrefix": "export-",
+            "contentTypes": [
+                "text/csv; charset=utf-8",
+                "text/csv",
+                "application/json",
+                "application/x-ndjson",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ]
         }
     }
 }

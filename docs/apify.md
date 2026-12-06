@@ -13,22 +13,30 @@ named in each step still exists under **Development > My Actors > (the Actor)**.
 ## How it works and what it charges
 
 - Each input (a public link, or a small file sent as base64) is converted by the same code as
-  the hosted service: package `aimart-parquet` 0.1.2 from PyPI, with the same limits (50 MB per
+  the hosted service: package `aimart-parquet` 0.3.0 from PyPI, with the same limits (50 MB per
   file, 120 s per conversion, the 700 MB job memory cap) and the same protection against links
   to private or local network addresses. Inputs that name files on the machine running the
   Actor are refused.
 - The Parquet file goes into the run's key-value store, with a download link; one dataset item
   per input reports the result, or the error with its code and hint.
+- **Other formats.** The input field **Also return the table as** (`outputFormat`) does what
+  the hosted service's `output_format` does: each converted table also comes back as CSV, JSON,
+  NDJSON/JSONL or Excel, a file stored in the key-value store beside its Parquet (keys starting
+  with `export-`), or as a Markdown table inside the dataset item. It costs the user nothing
+  more. An export that cannot be written (an Excel export over 500,000 cells, any export file
+  over 64 MB) fails the whole input, uncharged, and keeps neither file, as the hosted service
+  refuses such a call.
 - Two pay-per-event events, charged by the Actor's code (`apify/aimart_actor/core.py`):
 
   | event name (type it exactly) | price | charged when |
   |---|---|---|
-  | `file-converted` | $0.02 | a file was converted and its Parquet stored |
+  | `file-converted` | $0.02 | a file was converted and its Parquet stored, with its export when `outputFormat` asks for one (one event for both) |
   | `query-run` | $0.005 | the optional SQL ran successfully over one converted file (even if it matched no rows) |
 
-  These are the hosted service's prices. A failed input is never charged. Before each event the
-  Actor checks that the run's maximum charge (set by the user) still covers it; if not, it stops
-  and reports the remaining inputs as `skipped`, uncharged.
+  These are the hosted service's prices: there, too, a convert with an export costs what a
+  convert costs. A failed input is never charged. Before each event the Actor checks that the
+  run's maximum charge (set by the user) still covers it; if not, it stops and reports the
+  remaining inputs as `skipped`, uncharged.
 - Apify keeps 20% of what users pay. The platform's cost of running the Actor (memory and time)
   is taken from your share (Apify's formula: profit = 0.8 x revenue - platform costs): a run of
   a few small files takes a few seconds at 2 GB of memory, about $0.001 to $0.002 at Apify's
@@ -37,22 +45,25 @@ named in each step still exists under **Development > My Actors > (the Actor)**.
 - **Failed inputs cost you, not the user.** A failure is free for the user, but the time the
   Actor spent on it is platform cost, taken from your share. Most failures take under a second
   (a broken link, an unreadable file). The expensive one is a file that runs into the 120-second
-  conversion limit. So the Actor keeps a **failure budget**: once failed inputs have used
-  more than 120 seconds of a run in total, it does not start the remaining inputs. It reports them
-  as `skipped` with the code `failure_budget_reached`, and nothing is charged for them. The most
-  a run can then spend on failures is just under 4 minutes at 2 GB, about 0.13 compute units,
-  or about **$0.03 per run**, paid by you. Someone who sends only bad files, run after run,
-  costs you about that much per run, and Apify bills them nothing. If that happens, Apify's
-  Insights pages show many runs with no revenue. The only full protection is charging for the
-  platform's usage as well ("Pay per event + usage" in the monetization settings), but then a
-  failure is no longer free for the user, so this guide leaves it off.
+  conversion limit (an export shares those 120 seconds: it gets what the conversion left, and a
+  failed input's time counts whole, export included). So the Actor keeps a **failure budget**:
+  once failed inputs have used more than 120 seconds of a run in total, it does not start the
+  remaining inputs. It reports them as `skipped` with the code `failure_budget_reached`, and
+  nothing is charged for them. The most a run can then spend on failures is just under 4
+  minutes at 2 GB, about 0.13 compute units, or about **$0.03 per run**, paid by you. Someone
+  who sends only bad files, run after run, costs you about that much per run, and Apify bills
+  them nothing. If that happens, Apify's Insights pages show many runs with no revenue. The
+  only full protection is charging for the platform's usage as well ("Pay per event + usage"
+  in the monetization settings), but then a failure is no longer free for the user, so this
+  guide leaves it off.
 - **Restarted runs are not charged twice.** Apify sometimes moves a running Actor to another
   server, and a user can resurrect a finished run. Either way the Actor starts again from its
   first input, with the same storage. The Actor records each input's progress in the run's
   key-value store (records named `progress-001`, `progress-002` and so on), so a restarted run
-  skips what it already reported and charges nothing again. In the rare case that the server
-  stops during a charge, the Actor treats that charge as made. It never charges twice; at worst
-  one file is delivered without payment.
+  skips what it already reported and charges nothing again. A file it had stored but not yet
+  charged for (a Parquet or an export) is deleted, and that input starts again. In the rare
+  case that the server stops during a charge, the Actor treats that charge as made. It never
+  charges twice; at worst one file (with its export) is delivered without payment.
 
 ## Steps only you can do
 
@@ -88,7 +99,7 @@ each change.
 
 1. In the Actor, click **Build** (top right, or in the **Source** tab).
 2. Wait for the build to finish (a few minutes the first time). The build log ends with a line
-   like `aimart-parquet 0.1.2 apify 4.2.0`. A red build means something is wrong: copy the
+   like `aimart-parquet 0.3.0 apify 4.2.1`. A red build means something is wrong: copy the
    last 30 lines of the log and send them to whoever maintains the repository.
 
 ### 3. Test-run it with the sample
@@ -102,6 +113,15 @@ each change.
    **Parquet file** link, and in the **Query results** view four regions with North first
    (551.88). Click the Parquet link: a file named `parquet-001-sales.parquet` downloads.
 5. Before monetization the run is free, so the item's `charged` list is empty. That is expected.
+6. Now the export. Back in the **Input** tab, empty **SQL query**, set **Also return the table
+   as** to **Excel workbook (.xlsx)** (in JSON: `"outputFormat": "xlsx"`) and click **Start**.
+   The run should finish as **Succeeded**. In the **Output** tab the row now has an **Export
+   file** link as well, and the **Exports** view shows `format` `xlsx`, `rows` 6 and empty
+   `notes`. Click the export link: a file named `export-001-sales.xlsx` downloads, and it opens
+   in Excel (or LibreOffice) with one sheet, `data`: a header row and the 6 orders.
+   **Storage > Key-value store** lists it under **Export files** beside the Parquet. After
+   monetization (step 4) this run's **Charged** column says `file-converted` once: the export
+   costs nothing extra.
 
 ### 4. Set pay-per-event pricing
 
@@ -115,9 +135,9 @@ First add your billing details, which Apify asks for before monetization (step 6
    - Click **Add event** again. **Event name**: `query-run`. Title: `Query run`.
      Description: `One SQL query run over one converted file.` Price: `0.005`.
    - Give each event **one price for every discount tier** (no separate FREE, BRONZE, SILVER,
-     GOLD prices). The Apify SDK version this Actor uses (4.2.0) does not charge an event
-     priced per tier, so per-tier prices would give the work away; the Actor refuses to run
-     rather than do that.
+     GOLD prices). The Apify SDK version this Actor uses (4.2.1; this was read in 4.2.0's
+     source) does not charge an event priced per tier, so per-tier prices would give the work
+     away; the Actor refuses to run rather than do that.
    - **Delete** the event `apify-default-dataset-item` (Apify adds it by default). It charges
      for every dataset item, including the items that report a failed input. **This is
      required**: while it has a price, the Actor refuses every run, with a message saying so.
@@ -189,10 +209,15 @@ Apify writes the invoice on the 11th of each month for the previous month and pa
 4. **The limit**: run the sample with two links (the sample twice) and **Max cost per run** set
    to `0.03` in the run options. The first file is converted and queried, the second is
    `skipped` with `charge_limit_reached`, and the run charges $0.025.
-5. **Apify's own daily test** runs the Actor with the prefilled input (the sample) and expects a
+5. **An export costs nothing extra**: run the sample with **Also return the table as** set to
+   **Excel workbook (.xlsx)** and no SQL query. **Charged** says `file-converted` once, the
+   run's charged total is $0.02, and the **Export file** link downloads
+   `export-001-sales.xlsx`. (An export that cannot be written, and a refused charge that must
+   delete both files, cannot be produced with the sample; the repository's tests check them.)
+6. **Apify's own daily test** runs the Actor with the prefilled input (the sample) and expects a
    successful run with a non-empty dataset within 5 minutes; a failing Actor is marked **Under
    maintenance** after three days. If you get that email, look at the run it links to.
-6. **For agents**: in an MCP client connected to `https://mcp.apify.com`, the tool
+7. **For agents**: in an MCP client connected to `https://mcp.apify.com`, the tool
    `fetch-actor-details` with your Actor's name shows the input fields and pricing an agent sees.
 
 ## Updating the Actor (for maintainers)
@@ -202,31 +227,49 @@ Apify writes the invoice on the 11th of each month for the previous month and pa
   tested in `tests/unit/test_apify_actor.py` without the Apify SDK) and `aimart_actor/actor.py`
   (the SDK binding), and `README.md` (the Store page).
 - To move to a new `aimart-parquet` release, change its pin and regenerate `requirements.txt`
-  from the repository's root at that release's commit (`$UV` is your uv). The dependencies of
-  `aimart-parquet` stay at its `uv.lock`; the packages only the Apify SDK brings are held to
-  releases at least 14 days old (change the date):
+  from the repository's root at that release's commit (`$UV` is your uv; `git archive <tag> |
+  tar -x -C <empty folder>` gives that tree without touching your checkout). The dependencies
+  of `aimart-parquet` stay at its `uv.lock`; the packages only the Apify SDK brings are held to
+  releases at least 14 days older than the release (change the date), and so is the SDK: pin
+  the newest `apify` that date allows (the same command with a bare `apify` line shows it).
 
   ```bash
   $UV export --frozen --no-dev --no-hashes --no-emit-project --no-header --no-annotate > /tmp/lock.txt
-  printf 'aimart-parquet==0.1.2\napify==4.2.0\n' > /tmp/req.in
+  printf 'aimart-parquet==0.3.0\napify==4.2.1\n' > /tmp/req.in
   pins=(); for p in aimart-parquet $(sed 's/[= ;].*//' /tmp/lock.txt); do pins+=(--exclude-newer-package "$p=2100-01-01T00:00:00Z"); done
   $UV pip compile /tmp/req.in -c /tmp/lock.txt -p 3.13 --python-platform x86_64-manylinux_2_28 \
-    --exclude-newer 2026-11-03T00:00:00Z "${pins[@]}" --generate-hashes --no-header --no-annotate
+    --exclude-newer 2026-11-17T00:00:00Z "${pins[@]}" --generate-hashes --no-header --no-annotate
   ```
 
-  Paste the output under the comment at the top of `apify/requirements.txt`, update the dates
-  in that comment, and run `make check` (a test reads the pins).
+  Paste the output under the comment at the top of `apify/requirements.txt`, update the
+  versions and dates in that comment, the versions in the Dockerfile's comment and in step 2
+  above, and run `make check` (a test reads the pins and the versions these state). Check every
+  name the Actor imports from `aimart_parquet` still exists in the new release, and when the
+  SDK moves, read its `_charging.py` for what `core.py` and `actor.py` cite.
 - Known limitations (each errs on the side of the user, never charging twice or for a
   failure):
   - A run restarted while a charge was in flight counts that charge as made (its outcome
-    cannot be read back). At most one input per restart may be delivered unpaid.
+    cannot be read back). At most one input per restart may be delivered unpaid, its export
+    included. That holds for a charge Apify refused or that failed, when the restart comes
+    before the Actor recorded the answer; once it has, a restart reports the input as
+    `skipped` or `failed` and deletes its files again.
   - If the restart came right after a file's conversion was charged and before its query ran,
     that query is reported as `query_interrupted`, unpaid; it is not run again.
-  - A charge refused at the limit withdraws the stored Parquet and then records the result; a
-    restart in the instant between the two would report that file as converted and charged
-    although nothing was charged and its link no longer works.
   - Failed inputs cost the owner up to about $0.03 of compute per run (the failure budget,
     `FAILURE_BUDGET_S` in `core.py`); runs made only of failing inputs are paid by the owner.
+  - An export refused by the service (over the xlsx cell cap or the 64 MB export cap, out of
+    time) reports the hosted service's error as it is: its hint says `output_format`, the
+    service's name for `outputFormat`.
+  - Apify refuses a record whose content type its collection does not list, and its
+    documentation does not say whether it compares a parameter such as `; charset=utf-8`. The
+    CSV export is stored as `text/csv; charset=utf-8`, the hosted service's type, so the
+    `exports` collection lists `text/csv` both with and without it. A refusal there would fail
+    every CSV export unpaid (the item says `internal_error`): try one CSV export after the build.
+  - The image pins apify 4.2.1, the newest SDK 14 days before 0.3.0's release. The SDK
+    behaviours `core.py` and `actor.py` rely on (an event charged once past the run's maximum,
+    idempotency keys kept for three minutes, events priced per tier not charged) were read in
+    4.2.0's source; 4.2.1 is a patch release with the same dependencies that was not re-read.
+    The paid test runs above (steps 2 to 5 of "How to check that it works") exercise them.
 - To try the Actor locally: install the pinned packages into a virtual environment, install
   `apify-cli` (`npm install apify-cli@1.11.0` in a scratch folder), and from `apify/` run
   `apify run --purge --entrypoint aimart_actor --input-file input.json` with that environment's
