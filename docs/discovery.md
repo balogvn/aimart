@@ -119,7 +119,10 @@ Glama copied the server from the registry about 90 minutes after the first publi
 connector page (`glama.ai/mcp/connectors/io.github.balogvn/aimart-parquet`, health-checked,
 with the prices that are written in each tool's description) and a server page built from the
 repository README, which is why the README must describe the live service. The owner can
-sign in with GitHub and claim both pages; nothing else is needed.
+sign in with GitHub and claim both pages; nothing else is needed. Glama's documented way to
+prove ownership is `glama.json` in the repository's root (`"maintainers": ["balogvn"]`), and the
+service serves the same file at `/.well-known/glama.json`, which Glama's crawler asks for; after
+either changes, go through Glama's **Claim ownership** flow again.
 
 ### 3. x402 indexes: x402scan, Agent402, 402 Index
 

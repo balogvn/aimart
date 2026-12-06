@@ -196,7 +196,9 @@ Module docstrings explain the why; read the one you are about to change.
   middleware, and a field still open there to its end, applying Starlette's form limits (1 MiB a
   field, 1000 fields, 1000 files) and noting empty file parts, then replays it unchanged),
   `discovery.py`
-  (`/llms.txt`, server card, pricing, `retention_policy()`: the one data-retention statement),
+  (`/llms.txt`, server card, pricing, `retention_policy()`: the one data-retention statement,
+  and for crawlers `/robots.txt` and `/.well-known/glama.json`, equal to the root `glama.json`;
+  no A2A agent card, as its interfaces must speak A2A: `integration/test_crawler_files.py`),
   `schemas.py`.
 - `cli.py`: `serve`, `mcp`, `convert`, `inspect`.
 
@@ -613,7 +615,10 @@ each test's docstring has the incident.
   (KeyError). uvicorn and httpx's test transport always send it. `ScopeDefaultsMiddleware`
   (outermost) rebuilds it from `path` and defaults a missing `query_string`
   (`integration/test_host_scope_defaults.py`: the app behind a host that drops every optional
-  key, free and paid). Never read an optional scope key with `scope[...]`.
+  key, free and paid). Never read an optional scope key with `scope[...]`. It also serves the
+  MCP endpoint at broken spellings of its address (`/mcp&quot`, which a directory's health check
+  sent every 7.5 hours on 2026-12-06), setting `path` and `raw_path` to /mcp before anything
+  reads them, so the payment gate is the same.
 - **A setting pasted with a line break.** The first Modal deploy's `AIMART_PAY_TO_EVM` ended
   with CR LF (pasted from a phone message). Python's `$` also matches before a final newline,
   so an address ending in a bare line feed passed `Settings` and would have been named as a

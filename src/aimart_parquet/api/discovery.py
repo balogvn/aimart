@@ -42,6 +42,16 @@ GUIDANCE = (
 # Ready-made code for agents that already hold a Coinbase or Circle wallet (docs/recipes).
 RECIPES_URL = "https://github.com/balogvn/aimart/tree/main/docs/recipes"
 
+# Glama (glama.ai) lets a listing be claimed through glama.json, whose schema is
+# https://glama.ai/mcp/schemas/server.json (maintainers: GitHub usernames). Its documented place
+# is the repository's root; Glama's crawler also asked this server for /.well-known/glama.json,
+# five times on 2026-12-06, so the service serves the same document there.
+# tests/integration/test_crawler_files.py keeps the two equal.
+GLAMA_JSON: dict[str, Any] = {
+    "$schema": "https://glama.ai/mcp/schemas/server.json",
+    "maintainers": ["balogvn"],
+}
+
 
 def _tools(settings: Settings) -> list[str]:
     """MCP tool names, from the same table that prices them."""
@@ -158,6 +168,19 @@ def service_index(settings: Settings) -> dict[str, Any]:
         "output_formats": list(OUTPUT_FORMATS),  # convert's output_format; parquet always comes
         "data_retention": retention_policy(settings),
     }
+
+
+def robots_txt(settings: Settings) -> str:
+    """For web crawlers, which asked for it 43 times on 2026-12-06 and got a 404: everything
+    may be read except the signed, short-lived download links, and agents start at /llms.txt."""
+    base = settings.public_base_url
+    return (
+        "# AImart Parquet: a pay-per-call API for AI agents, not a website.\n"
+        f"# What it does and how to call it: {base}/llms.txt (and {base}/openapi.json).\n"
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Disallow: /v1/artifacts/\n"
+    )
 
 
 def llms_txt(settings: Settings) -> str:

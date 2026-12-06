@@ -77,6 +77,11 @@ def client_ip(scope: Scope, *, trust_forwarded_for: bool, trusted_hops: int = 1)
 # segments (quote() already keeps letters, digits and "-._~").
 _PATH_SAFE = "/!$&'()*+,;=:@"
 
+# The MCP address with an HTML-escaped quote left on its end: a directory's health check sent
+# /mcp&quot every 7.5 hours on 2026-12-06 (POST, then GET), and each 404 showed the service as
+# down there. These are served as /mcp itself, the same endpoint and payment gate.
+_BROKEN_MCP_PATHS = frozenset({"/mcp&quot", "/mcp&quot;", '/mcp"'})
+
 
 class ScopeDefaultsMiddleware:
     """Fill in what the ASGI spec lets a host leave out of a request's scope.
@@ -89,7 +94,10 @@ class ScopeDefaultsMiddleware:
     A missing ``raw_path`` is rebuilt by escaping ``path``, the path Starlette routes on: for
     the paid routes (plain ASCII) it is the same bytes, and the payment gate also matches the
     decoded path, so a route that is dispatched is a route that was checked. A ``raw_path`` or
-    ``query_string`` the host did pass is never touched.
+    ``query_string`` the host did pass is never touched, but for one case: a request for the
+    MCP endpoint under a broken spelling of its address (``_BROKEN_MCP_PATHS``) has its
+    ``path`` and ``raw_path`` set to /mcp here, before anything reads them, so the payment gate,
+    the rate limit and the access log all see /mcp.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -97,6 +105,9 @@ class ScopeDefaultsMiddleware:
         self._said: set[str] = set()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"] in _BROKEN_MCP_PATHS:
+            host_log.info("a broken MCP address was served as /mcp", extra={"path": scope["path"]})
+            scope["path"], scope["raw_path"] = "/mcp", b"/mcp"
         if scope["type"] in ("http", "websocket"):
             filled = []
             if scope.get("raw_path") is None:
