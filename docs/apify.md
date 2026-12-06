@@ -251,8 +251,13 @@ Apify writes the invoice on the 11th of each month for the previous month and pa
   - A run restarted while a charge was in flight counts that charge as made (its outcome
     cannot be read back). At most one input per restart may be delivered unpaid, its export
     included. That holds for a charge Apify refused or that failed, when the restart comes
-    before the Actor recorded the answer; once it has, a restart reports the input as
-    `skipped` or `failed` and deletes its files again.
+    before the Actor recorded the answer or deleted the files; once it has done either, a
+    restart reports the input as `skipped` or `failed` and deletes what is left of its files.
+  - A charge whose call failed after Apify had recorded it (the answer lost, and the client's
+    own retries under the same idempotency key failing too) is reported as `charge_failed`
+    and its files are deleted, though the run was charged for it. The Actor does not try the
+    charge again: Apify forgets the key after three minutes and those retries can take nearly
+    that long, so a later try could charge twice.
   - If the restart came right after a file's conversion was charged and before its query ran,
     that query is reported as `query_interrupted`, unpaid; it is not run again.
   - Failed inputs cost the owner up to about $0.03 of compute per run (the failure budget,

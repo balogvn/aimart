@@ -94,6 +94,12 @@ class ApifyPlatform:
             # 1.11.2). apify-client 3.5.1 raises its NotFoundError for any 404.
             return
 
+    async def exists(self, key: str) -> bool:
+        # A HEAD request on the platform: apify-client 3.5.1 answers False for a 404 and
+        # raises for any other error, which fails the run before that input is reported (a
+        # restart asks again).
+        return await self._kvs.record_exists(key)
+
     async def push(self, item: dict[str, Any]) -> None:
         await Actor.push_data(item)
 

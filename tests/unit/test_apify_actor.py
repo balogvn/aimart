@@ -63,8 +63,9 @@ class StubPlatform:
     it restarts a run (a migration or a resurrection): call ``core.run`` again on the same stub.
     ``kill_after`` names steps (``charge:<event>``, ``push``, ``remember:<state>``,
     ``save:<prefix>`` and ``discard:<prefix>``, the prefix being ``parquet`` or ``export``) after
-    which the process dies, once each, the step itself done. ``calls`` lists the saves, discards,
-    charges and pushes in order.
+    which the process dies, once each, the step itself done. ``fail`` names ``remember:<state>``
+    and ``discard:<prefix>`` steps that raise an API error instead of being done, once per
+    entry. ``calls`` lists the saves, discards, charges and pushes in order.
     """
 
     budget: int | None = None  # events the run's maximum charge still covers; None: unlimited
@@ -78,6 +79,7 @@ class StubPlatform:
     asked: list[str] = field(default_factory=list)
     records: dict[str, Any] = field(default_factory=dict)
     kill_after: set[str] = field(default_factory=set)
+    fail: list[str] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
 
     def _step(self, name: str) -> None:
@@ -85,10 +87,17 @@ class StubPlatform:
             self.kill_after.discard(name)
             raise Killed(name)
 
+    def _api(self, name: str) -> None:
+        if name in self.fail:
+            self.fail.remove(name)
+            msg = f"API error at {name}"
+            raise OSError(msg)
+
     async def recall(self, key: str) -> Any:
         return json.loads(json.dumps(self.records[key])) if key in self.records else None
 
     async def remember(self, key: str, value: dict[str, Any]) -> None:
+        self._api(f"remember:{value['state']}")
         self.records[key] = json.loads(json.dumps(value))
         self._step(f"remember:{value['state']}")
 
@@ -120,11 +129,15 @@ class StubPlatform:
         return f"https://api.apify.test/v2/key-value-stores/s/records/{key}?signature=x"
 
     async def discard(self, key: str) -> None:
+        self._api(f"discard:{key.split('-', 1)[0]}")
         self.discarded.append(key)
         self.calls.append(f"discard:{key}")
         self.saved.pop(key, None)
         self.content_types.pop(key, None)
         self._step(f"discard:{key.split('-', 1)[0]}")
+
+    async def exists(self, key: str) -> bool:
+        return key in self.saved
 
     async def push(self, item: dict[str, Any]) -> None:
         # What the platform stores: JSON. A value JSON cannot hold must fail here, as it would.
@@ -957,6 +970,52 @@ async def test_a_refused_charge_recorded_before_a_restart_is_reported_and_its_fi
     assert item["status"] == "skipped"
     assert item["error"]["code"] == "charge_limit_reached"
     assert platform.saved == {}
+    assert platform.charges == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "fail"),
+    [
+        (False, ["remember:ready"]),
+        # The Parquet's delete failed too: its record outlives the export's.
+        (RuntimeError("API down"), ["remember:ready", "discard:parquet"]),
+    ],
+)
+async def test_a_charge_that_did_not_go_through_is_not_resurrected_as_made(
+    service: Service, answer: bool | Exception, fail: list[str]
+) -> None:
+    """The charge was refused or failed, and writing that down ('ready') failed: the run deleted
+    the files and failed, its progress record still the draft written before the charge. A
+    resurrected run delivered that draft: converted and charged, both links dead, nothing
+    charged. A file the draft names is gone, so the restart reports the failure instead."""
+    platform = StubPlatform(charge_answers=[answer], fail=fail)
+    with pytest.raises(OSError, match="remember:ready"):
+        await core.run(one_file("csv"), service, platform)
+    await core.run(one_file("csv"), service, platform)
+    [item] = platform.items
+    assert item["status"] == "failed"
+    assert item["error"]["code"] == "charge_failed"
+    assert item["charged"] == []
+    assert "parquetUrl" not in item
+    assert platform.saved == {}
+    assert platform.charges == []
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+async def test_an_unpaid_file_whose_delete_failed_is_deleted_again(
+    service: Service, failures: int
+) -> None:
+    """The charge was refused and the export's delete failed. The 'pushed' record kept no list
+    of it, so it stayed in the store, listed in the run's Output tab, through a restart too.
+    Now the run tries again once every input is done, and a restart tries again after that."""
+    platform = StubPlatform(charge_answers=[False], fail=["discard:export"] * failures)
+    await core.run(one_file("csv"), service, platform)
+    if failures == 2:  # the second try failed as well: the restart deletes it
+        assert list(platform.saved) == ["export-001-a.csv"]
+        await core.run(one_file("csv"), service, platform)
+    assert platform.saved == {}
+    [item] = platform.items
+    assert item["status"] == "skipped"
     assert platform.charges == []
 
 

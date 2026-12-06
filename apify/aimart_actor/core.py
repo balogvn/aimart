@@ -22,7 +22,12 @@ Money, as on the hosted service: a failure is never charged and unpaid work is n
   charges it anyway, once, "so that the platform detects the exhausted budget and terminates the
   run" (apify 4.2.0, ``ChargingManager.charge``); checking first keeps the run off that path.
 * A charge that does not go through (``Platform.charge`` answers False or raises) withdraws
-  what it was for: the stored Parquet and export are deleted, the query rows are dropped.
+  what it was for: the stored Parquet and export are deleted, the query rows are dropped. A
+  call that raised is not tried again, though the platform may have recorded the charge (its
+  answer lost, and the client's own retries under the same key failing too): the platform
+  forgets an idempotency key after three minutes, which those retries can nearly use up, so a
+  later try could charge twice. That rare case is the one failure that is charged
+  (docs/apify.md, known limitations).
 * A run can be restarted from the start, with the same input and storages: Apify migrates runs
   between servers "at any time", and a user can resurrect a finished run (docs.apify.com/
   platform/actors/development/builds-and-runs/state-persistence). The SDK forgets an
@@ -129,6 +134,9 @@ class Platform(Protocol):
     async def discard(self, key: str) -> None:
         """Delete the record ``key`` from the run's key-value store. A key with no record is
         not an error: a withdrawal names every record an input may have stored."""
+
+    async def exists(self, key: str) -> bool:
+        """Whether the run's key-value store holds the record ``key``."""
 
     async def push(self, item: dict[str, Any]) -> None:
         """Append ``item`` to the run's default dataset."""
@@ -591,14 +599,19 @@ class Progress:
       again, so no export (or Parquet) is left in the store that nobody paid for.
     * ``charging``: written just before a charge, with the item as it is if the charge went
       through. A restart finds it when the charge's outcome is unknown, and counts the charge as
-      made: the item is delivered, nothing is charged again.
+      made: the item is delivered, nothing is charged again. Unless a file the item names is
+      gone: files are deleted only once their charge is known not to have gone through, and
+      here the run failed writing ``ready`` after deleting them. The input is then reported as
+      ``charge_failed``, unpaid, and what is left of its files is deleted.
     * ``ready``: the item, final, about to be pushed, and in ``withdraw`` the stored files it
       no longer names (a charge refused or failed, an export that could not be stored). They
       are deleted after this record is written and before the push, and a restart deletes
       them again before pushing the item unless the dataset's last item shows the push went
       through: a restart in between reports the refusal, never the draft of a charge that was
       refused, and leaves no file behind.
-    * ``pushed``: the item is in the dataset; only its ``brief`` is kept.
+    * ``pushed``: the item is in the dataset; only its ``brief`` is kept, and in ``withdraw``
+      the files it withdrew whose delete failed: the run tries them again at its end, and a
+      restart does too.
     """
 
     platform: Platform
@@ -782,16 +795,36 @@ def _log_charge_error(exc: Exception, job: Job) -> None:
     internal_error(exc, input_index=job.index, step="charge")
 
 
-async def _withdraw(platform: Platform, keys: Iterable[str], job: Job) -> None:
-    """Delete stored files nobody paid for (a charge refused, failed or never made). If even
-    that fails, say so loudly: the file stays reachable by its link until the run's storage
-    expires (a restart tries again, from the input's progress record)."""
+async def _withdraw(platform: Platform, keys: Iterable[str], job: Job) -> list[str]:
+    """Delete stored files nobody paid for (a charge refused, failed or never made). A delete
+    that fails is logged as an error and its key returned: the file stays reachable by its link
+    (an export is listed in the run's Output tab) until a delete goes through. The run tries
+    again at its end, and a restart does too, from the input's progress record (``pushed``
+    keeps the keys once the item is in the dataset); failing that, the file stays until the
+    run's storage expires."""
+    left: list[str] = []
     for key in keys:
         try:
             await platform.discard(key)
         except Exception as exc:  # noqa: BLE001
             internal_error(exc, input_index=job.index, step="withdraw")
             log.error("an unpaid output could not be deleted", extra={"input_index": job.index})
+            left.append(key)
+    return left
+
+
+def _files(item: Mapping[str, Any]) -> list[str]:
+    """The keys of the stored files a converted item names: its Parquet, and its export file."""
+    export = item.get("export") or {}
+    return [item["parquetKey"], *([export["key"]] if "key" in export else [])]
+
+
+async def _stored(platform: Platform, keys: Iterable[str]) -> bool:
+    """Whether every record of ``keys`` is still in the run's key-value store."""
+    for key in keys:
+        if not await platform.exists(key):
+            return False
+    return True
 
 
 async def run(raw: object, service: Service, platform: Platform) -> Summary:
@@ -805,6 +838,9 @@ async def run(raw: object, service: Service, platform: Platform) -> Summary:
     summary = Summary()
     stop: dict[str, Any] | None = None  # why the remaining inputs are skipped
     failing_s = 0.0  # time spent on inputs that failed, this attempt and earlier ones
+    # Unpaid files of reported inputs whose delete failed (in this attempt or an earlier one),
+    # deleted again once every input is done: no item names them, but their links still work.
+    undeleted: list[tuple[Job, list[str]]] = []
     for job in plan.jobs:
         record = await progress.load(job.index)
         seconds = 0.0
@@ -815,18 +851,21 @@ async def run(raw: object, service: Service, platform: Platform) -> Summary:
             await _withdraw(platform, record["keys"], job)
             record = None
         if record is not None and record["state"] == "pushed":
+            if record.get("withdraw"):
+                undeleted.append((job, record["withdraw"]))
             summary.add(record["brief"])
             stop, failing_s = record["stop"], failing_s + record["seconds"]
             continue
+        in_dataset = False  # the item was pushed by an earlier attempt
         if record is not None:  # an earlier attempt prepared this item: deliver it as it is
             item, stop, seconds = record["item"], record["stop"], record.get("seconds", 0.0)
             withdraw = record.get("withdraw", [])
-            if record["state"] == "ready" and await progress.was_pushed(job.index):
-                await _withdraw(platform, withdraw, job)
-                await _reported(progress, job, item, stop, seconds)
-                summary.add(brief(item))
-                failing_s += seconds
-                continue
+            if record["state"] == "charging" and not await _stored(platform, _files(item)):
+                # Its charge was refused or failed: nothing else deletes a charging input's
+                # files. The run then failed writing 'ready', so the draft was never replaced;
+                # delivered, it said converted and charged, its links dead, nothing charged.
+                item, withdraw = _failed(job, charge_failed(EVENT_CONVERT)), _files(item)
+            in_dataset = record["state"] == "ready" and await progress.was_pushed(job.index)
         else:
             if stop is None and failing_s > FAILURE_BUDGET_S:
                 stop = failure_budget_reached()
@@ -842,6 +881,32 @@ async def run(raw: object, service: Service, platform: Platform) -> Summary:
                 if outcome.stop:
                     stop = limit_reached(EVENT_CONVERT)
         failing_s += seconds
+        left = await _deliver(
+            platform, progress, job, item, stop, seconds, withdraw, in_dataset=in_dataset
+        )
+        if left:
+            undeleted.append((job, left))
+        summary.add(brief(item))
+    for reported, keys in undeleted:  # a file still left waits in its 'pushed' record
+        await _withdraw(platform, keys, reported)
+    return summary
+
+
+async def _deliver(
+    platform: Platform,
+    progress: Progress,
+    job: Job,
+    item: dict[str, Any],
+    stop: Any,
+    seconds: float,
+    withdraw: list[str],
+    *,
+    in_dataset: bool,
+) -> list[str]:
+    """Report one input: record its item as ``ready``, delete the stored files it withdraws,
+    push it (unless an earlier attempt did) and mark it ``pushed``. Returns the withdrawn files
+    whose delete failed, which the ``pushed`` record keeps for the run's end and a restart."""
+    if not in_dataset:
         try:
             await progress.mark(
                 job.index, "ready", item=item, stop=stop, seconds=seconds, withdraw=withdraw
@@ -849,14 +914,10 @@ async def run(raw: object, service: Service, platform: Platform) -> Summary:
         except Exception:
             await _withdraw(platform, withdraw, job)  # the run fails, leaving nothing unpaid
             raise
-        await _withdraw(platform, withdraw, job)
+    left = await _withdraw(platform, withdraw, job)
+    if not in_dataset:
         await platform.push(item)
-        await _reported(progress, job, item, stop, seconds)
-        summary.add(brief(item))
-    return summary
-
-
-async def _reported(
-    progress: Progress, job: Job, item: dict[str, Any], stop: Any, seconds: float
-) -> None:
-    await progress.mark(job.index, "pushed", brief=brief(item), stop=stop, seconds=seconds)
+    await progress.mark(
+        job.index, "pushed", brief=brief(item), stop=stop, seconds=seconds, withdraw=left
+    )
+    return left
