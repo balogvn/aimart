@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/balogvn/aimart/compare/v0.3.0...v0.3.1) (2026-12-02)
+
+
+### Bug fixes
+
+* **docker:** Bump astral-sh/uv from 0.13.9 to 0.13.10 in the docker-base-images group ([fb85309](https://github.com/balogvn/aimart/commit/fb85309bd3365f8591c2057cb7326675155aff64))
+
 ## [0.3.0](https://github.com/balogvn/aimart/compare/v0.2.0...v0.3.0) (2026-12-01)
 
 
