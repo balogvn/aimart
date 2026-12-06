@@ -8,10 +8,10 @@ no argument names, and an MCP refusal is logged as "/mcp 200".
 
 0.4.0 records those refusals where they are decided, all before the quote (MCP's
 ``argument_checker``, REST's ``_body_check`` for the body's schema and for a field sent in the
-query string, the upload form's check), and what each successful conversion returned. Names and
-format values only. The report is kept in ``<artifact_dir>/.demand`` across restarts. Recording
-must never change a refusal (status, body, "you were not charged"), quote a price, or fail a
-conversion.
+query string, the upload form's check), and what each conversion that ran returned. Names and
+format values only. The report is kept across restarts in ``AIMART_DEMAND_STATE_DIR`` (on Modal
+``/artifacts/.demand``; these tests set it as Modal does). Recording must never change a refusal
+(status, body, "you were not charged"), quote a price, or fail a conversion.
 
 Every value here is synthetic: demand data holds agents' own words.
 """
@@ -27,6 +27,7 @@ from urllib.parse import quote
 
 import anyio
 import pytest
+from pydantic import ValidationError
 
 import aimart_testkit as kit
 from aimart_parquet.api import app as app_module
@@ -34,6 +35,7 @@ from aimart_parquet.demand import MAX_KEYS, STATE_FILE
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+    from pathlib import Path
 
     from aimart_parquet.config import Settings
 
@@ -51,11 +53,14 @@ def body(**extra: Any) -> dict[str, Any]:
 
 
 @pytest.fixture
-async def h(
-    make_settings: Callable[..., Settings], facilitator: kit.FakeFacilitator
-) -> AsyncIterator[kit.AppHarness]:
-    settings = make_settings(admin_token=TOKEN)
-    async with kit.running_app(settings, facilitator=facilitator) as harness:
+def kept(make_settings: Callable[..., Settings], tmp_path: Path) -> Settings:
+    """Settings as on Modal: the report kept in the artifact directory's ``.demand``."""
+    return make_settings(admin_token=TOKEN, demand_state_dir=tmp_path / "artifacts" / ".demand")
+
+
+@pytest.fixture
+async def h(kept: Settings, facilitator: kit.FakeFacilitator) -> AsyncIterator[kit.AppHarness]:
+    async with kit.running_app(kept, facilitator=facilitator) as harness:
         yield harness
 
 
@@ -147,6 +152,23 @@ REFUSALS = {
         {"mcp:convert_to_parquet": {"options.skip_rows": 1}},
         {"output_format": {"pdf": 1}},
     ),
+    # A format the service offers, refused for its capitals alone, is marked so: lowercased
+    # alone it read as csv refused (review 2026-12-02). Each surface knows what it offers.
+    "rest-case": Refusal(
+        lambda h: rest(h, "/v1/preview", json={"artifact_id": ARTIFACT, "format": "JSON"}),
+        {},
+        {"format": {"json (case)": 1}},
+    ),
+    "form-case": Refusal(
+        lambda h: rest(h, "/v1/convert/upload", data={"output_format": "CSV"}, files=UPLOAD),
+        {},
+        {"output_format": {"csv (case)": 1}},
+    ),
+    "mcp-case": Refusal(
+        lambda h: mcp(h, "convert_to_parquet", body(options={"format": "Csv"})),
+        {},
+        {"options.format": {"csv (case)": 1}},
+    ),
 }
 
 
@@ -228,6 +250,45 @@ async def test_each_conversion_counts_what_it_returned(
     assert demand["refused_values"] == {}
 
 
+async def test_a_conversion_counts_when_it_ran_even_if_its_payment_then_fails(
+    kept: Settings,
+) -> None:
+    # Counted in Service._convert, before the payment layer settles: a call whose settlement
+    # fails (402, its outputs deleted) counts too. The report said "successful conversions"
+    # and the docs "paid" (review 2026-12-02); they now say what is counted, and AGENTS.md
+    # lists counting at the commit as a known gap. If this starts failing because only paid
+    # conversions count, reword scripts/demand_report.py and the docs back.
+    failing = kit.FakeFacilitator(settle_ok=False)
+    async with kit.running_app(kept, facilitator=failing) as h:
+        r = await h.paying.post("/v1/convert", json=body(output_format="csv"))
+        assert r.status_code == 402, r.text
+        assert (await report(h))["output_formats"] == {"csv": 1}
+
+
+async def test_a_refused_body_is_listed_once_for_the_400_and_the_report(
+    h: kit.AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Pydantic builds every problem of a refusal, inputs included, before one is read: a 13.9
+    # MB body of 1,000,000 undeclared fields took 676 ms for the 400, and the report listed
+    # it again, 590 ms more on the event loop paid calls share (review 2026-12-02).
+    listed: list[int] = []
+    real = ValidationError.errors
+
+    def counted(self: ValidationError, **kwargs: Any) -> Any:
+        listed.append(self.error_count())
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(ValidationError, "errors", counted)
+    status, answer = await rest(h, "/v1/convert", json=body(sheet_name=SECRET, colour=SECRET))
+    assert status == 400
+    problems = answer["error"]["details"]["problems"]
+    assert [p["field"] for p in problems] == ["sheet_name", "colour"]
+    assert listed == [2]
+    assert (await report(h))["unknown_arguments"] == {
+        "rest:POST /v1/convert": {"colour": 1, "sheet_name": 1}
+    }
+
+
 async def test_a_conversion_still_succeeds_and_settles_when_recording_fails(
     h: kit.AppHarness, facilitator: kit.FakeFacilitator
 ) -> None:
@@ -260,10 +321,10 @@ async def test_the_report_shows_every_counter_and_its_bounds(h: kit.AppHarness) 
 
 
 async def test_the_report_survives_a_restart_on_the_same_volume(
-    make_settings: Callable[..., Settings], facilitator: kit.FakeFacilitator
+    kept: Settings, facilitator: kit.FakeFacilitator
 ) -> None:
     # A deploy starts a new container on the same Volume: the report used to start empty.
-    settings = make_settings(admin_token=TOKEN)
+    settings = kept
     async with kit.running_app(settings, facilitator=facilitator) as first:
         for refusal in REFUSALS.values():
             await refusal.send(first)
@@ -283,12 +344,12 @@ async def test_the_report_survives_a_restart_on_the_same_volume(
 
 
 async def test_the_report_is_saved_while_the_service_runs(
-    make_settings: Callable[..., Settings], monkeypatch: pytest.MonkeyPatch
+    kept: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A container killed without its shutdown (for memory, or by the host) loses at most the
     # last SAVE_INTERVAL_S: the lifespan saves what changed in the background.
     monkeypatch.setattr(app_module, "SAVE_INTERVAL_S", 0.05)
-    settings = make_settings(admin_token=TOKEN)
+    settings = kept
     path = settings.artifact_dir / ".demand" / STATE_FILE
     async with kit.running_app(settings) as h:
         await REFUSALS["rest-unknown-field"].send(h)

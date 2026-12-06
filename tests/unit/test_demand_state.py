@@ -1,12 +1,17 @@
-"""The demand report outlives restarts and deploys: ``<artifact_dir>/.demand/state.json``.
+"""The demand report outlives restarts and deploys: ``AIMART_DEMAND_STATE_DIR/state.json``.
 
 The report lived in memory, and with one container kept running on Modal every deploy emptied
-it: after the 0.3.0 deploy (2026-12-01) it showed nothing. It is now kept in a file on the
-artifact store's disk (Modal's Volume), loaded at startup and saved atomically while it changes.
-A capability request's text is kept 30 days; counts hold names and sanitized format values only.
+it: after the 0.3.0 deploy (2026-12-01) it showed nothing. It is now kept in a file on Modal's
+Volume (``/artifacts/.demand``), loaded at startup and saved atomically while it changes. A
+capability request's text is kept 30 days; counts hold names and sanitized format values only.
 An unusable file starts the report afresh with one WARNING that names the problem, never what
 the file holds (agents' own words). The folder sits beside the artifacts, so the store must never
 take it for one: no sweep, eviction or budget may touch it.
+
+The review of 2026-12-02 found what the first version missed: any local store kept the file, so
+Cloud Run's /tmp (the instance's memory) was reported as kept across deploys, and a setting now
+decides; a save cut short by a kill left a copy of the texts that nothing deleted; and a file
+of any size was parsed whole before the service answered, and was capped in memory only.
 
 Every value here is synthetic.
 """
@@ -16,16 +21,22 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
+import subprocess
+import sys
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from aimart_parquet import demand as demand_module
-from aimart_parquet.artifacts import GcsArtifactStore, LocalArtifactStore, state_dir
+from aimart_parquet.api.app import create_app
+from aimart_parquet.artifacts import LocalArtifactStore
 from aimart_parquet.demand import (
+    FORMAT_FIELDS,
     MAX_KEYS,
     OTHER,
     RETENTION_DAYS,
@@ -33,7 +44,11 @@ from aimart_parquet.demand import (
     CapabilityRequest,
     DemandSignals,
 )
-from fixtures.money.fake_gcs import FakeClient
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from aimart_parquet.config import Settings
 
 SECRET = "Zoë Example 4242 synthetic"
 DAY = 86_400
@@ -306,8 +321,7 @@ def test_the_state_folder_is_never_swept_evicted_or_counted(tmp_path: Path) -> N
     # sweep took the folder for a half-written artifact past its TTL and deleted it, and the
     # budget would have counted the report against the outputs.
     artifacts = store(tmp_path / "artifacts")
-    folder = state_dir(artifacts, "demand")
-    assert folder == artifacts.root / ".demand"
+    folder = artifacts.root / ".demand"  # where Modal keeps it (deploy/modal_app.py)
     demand = DemandSignals(folder)
     demand.output_format("csv")
     demand.flush()
@@ -325,20 +339,197 @@ def test_the_state_folder_is_never_swept_evicted_or_counted(tmp_path: Path) -> N
     assert DemandSignals(folder).snapshot()["output_formats"] == {"csv": 1}
 
 
-def test_the_gcs_store_keeps_the_report_in_memory(tmp_path: Path) -> None:
-    # On Cloud Run the local folder is a cache in the instance's memory: a file there would
-    # promise a durability it does not have.
-    gcs = GcsArtifactStore(
-        tmp_path / "cache",
-        bucket="b",
-        ttl_s=60,
-        max_total_bytes=4096,
-        secret=b"k",
-        client=FakeClient(),
+def test_without_a_state_folder_the_app_keeps_the_report_in_memory(
+    make_settings: Callable[..., Settings],
+) -> None:
+    # On Cloud Run the local disk is the instance's memory, with a bucket or without: a file
+    # there would promise a durability it does not have. This test used to check that the GCS
+    # store kept no file; the local store did keep one, and Cloud Run without a bucket (a local
+    # store in /tmp) reported "kept across restarts and deploys" (review 2026-12-02). The
+    # deployment now says where the report outlives the instance: AIMART_DEMAND_STATE_DIR.
+    settings = make_settings()
+    app = create_app(settings)
+    demand = app.state.service.demand
+    assert demand.persistent is False
+    snap = demand.snapshot()
+    assert snap["kept_across_restarts"] is False
+    assert snap["note"].startswith("counters reset on restart")
+    assert not (settings.artifact_dir / ".demand").exists()
+    kept = make_settings(demand_state_dir=settings.artifact_dir / ".demand")
+    assert create_app(kept).state.service.demand.persistent is True
+    assert (settings.artifact_dir / ".demand" / STATE_FILE).is_file()
+
+
+@pytest.mark.parametrize(
+    ("inside", "allowed"),
+    [(".demand", True), (".state/demand", True), ("demand", False), ("Zz" * 12, False)],
+)
+def test_a_state_folder_among_the_artifacts_must_be_a_dot_folder(
+    make_settings: Callable[..., Settings], tmp_path: Path, inside: str, allowed: bool
+) -> None:
+    # A folder there whose name could be an artifact id would be read by the store's sweep and
+    # eviction (artifacts._folders); a dot-folder never is.
+    folder = tmp_path / "artifacts" / inside
+    if allowed:
+        assert make_settings(demand_state_dir=folder).demand_state_dir == folder
+    else:
+        with pytest.raises(ValueError, match="must be a dot-folder"):
+            make_settings(demand_state_dir=folder)
+    assert make_settings(demand_state_dir=tmp_path / "elsewhere").demand_state_dir is not None
+
+
+# ------------------------------------------------------------------ what a save leaves behind
+TEXT = "synthetic request text that must not outlive its 30 days"
+
+
+def test_a_save_cut_short_by_a_kill_leaves_no_copy_past_its_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A container killed between the write and the rename (out of memory at the 2 GiB limit,
+    or the host's stop deadline during the shutdown save) left ``.state-XXXX.tmp``: the whole
+    report, request texts included, which nothing read or deleted; 31 days later the live
+    report held no request and the file still held the text (review 2026-12-02)."""
+    folder = tmp_path / ".demand"
+    child = (
+        "import os, signal\n"
+        "from pathlib import Path\n"
+        "from aimart_parquet.demand import CapabilityRequest, DemandSignals\n"
+        f"demand = DemandSignals(Path({str(folder)!r}))\n"
+        f"demand.capability_request(CapabilityRequest(task={TEXT!r}))\n"
+        "Path.replace = lambda *_: os.kill(os.getpid(), signal.SIGKILL)  # after the write\n"
+        "demand.flush()\n"
     )
-    assert state_dir(gcs, "demand") is None
-    assert DemandSignals(state_dir(gcs, "demand")).persistent is False
-    assert not (tmp_path / "cache" / ".demand").exists()
+    done = subprocess.run(
+        [sys.executable, "-c", child], capture_output=True, text=True, check=False, timeout=120
+    )
+    assert done.returncode == -signal.SIGKILL, done.stderr
+    [orphan] = [p for p in folder.iterdir() if p.name != STATE_FILE]
+    assert TEXT in orphan.read_text(encoding="utf-8")  # what the kill left
+    later = time.time() + (RETENTION_DAYS + 1) * DAY
+    monkeypatch.setattr(demand_module.time, "time", lambda: later)
+    DemandSignals(folder)
+    assert [p.name for p in folder.iterdir()] == [STATE_FILE]
+    assert TEXT not in (folder / STATE_FILE).read_text(encoding="utf-8")
+
+
+def test_a_save_under_way_elsewhere_is_left_until_it_is_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # During a deploy two containers share the Volume: the other one's temporary file may be a
+    # save in progress, so only one older than ORPHAN_AGE_S is deleted.
+    folder = tmp_path / ".demand"
+    demand = DemandSignals(folder)
+    handle, name = tempfile.mkstemp(
+        dir=folder, prefix=demand_module._TMP_PREFIX, suffix=demand_module._TMP_SUFFIX
+    )
+    os.close(handle)
+    other = Path(name)
+    stuck = folder / f"{demand_module._TMP_PREFIX}stuck{demand_module._TMP_SUFFIX}"
+    stuck.mkdir()  # a temporary file nothing can delete
+    DemandSignals(folder)
+    assert other.exists()
+    now = time.time()
+    with caplog.at_level(logging.INFO, logger="aimart.demand"):
+        monkeypatch.setattr(demand_module.time, "time", lambda: now + 30)
+        demand.flush()  # looked for at most every ORPHAN_CHECK_S
+        assert other.exists()
+        later = now + demand_module.ORPHAN_AGE_S + demand_module.ORPHAN_CHECK_S
+        monkeypatch.setattr(demand_module.time, "time", lambda: later)
+        demand.flush()
+        assert not other.exists()
+        monkeypatch.setattr(
+            demand_module.time, "time", lambda: later + 2 * demand_module.ORPHAN_CHECK_S
+        )
+        demand.flush()
+    [warning] = warnings(caplog)  # once, not once a look
+    assert warning.getMessage() == "demand report: a cut-short save's file not deleted"
+    assert stuck.is_dir()
+
+
+# ------------------------------------------------------------------ the file's size
+def test_a_file_larger_than_any_this_release_writes_is_refused_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The file was read and parsed whole before the service answered anything, at about 12
+    bytes of memory a byte: 48 MB took 4.4 s and 572 MB, and one of 150 MB or more would stop
+    every start at Modal's 2 GiB limit (review 2026-12-02)."""
+    folder = tmp_path / ".demand"
+    folder.mkdir()
+    saved = {
+        "version": 1,
+        "since": 1,
+        "capability_requests": [{"id": "a1", "at": int(time.time()), "task": SECRET}],
+    }
+    (folder / STATE_FILE).write_text(json.dumps(saved))
+    size = (folder / STATE_FILE).stat().st_size
+    monkeypatch.setattr(demand_module, "MAX_STATE_BYTES", size)
+    read = DemandSignals(folder).snapshot()["capability_requests_recent"]
+    assert [r["id"] for r in read] == ["a1"]  # at the cap: read
+    (folder / STATE_FILE).write_text(json.dumps(saved))  # as it was (the load rewrote it whole)
+    parsed: list[bytes] = []
+    monkeypatch.setattr(demand_module, "_parse", parsed.append)
+    monkeypatch.setattr(demand_module, "MAX_STATE_BYTES", size - 1)
+    with caplog.at_level(logging.INFO, logger="aimart.demand"):
+        demand = DemandSignals(folder)
+    assert parsed == []  # refused unread
+    [warning] = warnings(caplog)
+    assert warning.problem == (  # type: ignore[attr-defined]
+        f"it holds {size:,} bytes, more than the {size - 1:,} this release reads"
+    )
+    assert SECRET not in json.dumps(warning.__dict__, default=str)
+    assert demand.snapshot()["capability_requests_recent"] == []
+    assert SECRET not in (folder / STATE_FILE).read_text()  # replaced at once
+
+
+def test_the_largest_file_this_release_writes_is_well_under_the_cap(tmp_path: Path) -> None:
+    # The cap must never refuse a file the service wrote: 200 requests of the longest texts,
+    # each character astral (12 bytes in JSON, the most any takes), and every counter full,
+    # over more surfaces than the service names (about 22).
+    demand = DemandSignals(tmp_path / ".demand")
+    wide = "\U0001f600"
+    for _ in range(demand_module._RECENT_REQUESTS):
+        demand.capability_request(
+            CapabilityRequest(
+                task=wide * 1000,
+                input_formats=[wide * 32] * 10,
+                desired_output=wide * 300,
+                max_price_usd=999.123456789,
+                calls_per_month=99_999_999,
+                agent=wide * 100,
+            )
+        )
+    for surface in range(25):
+        for i in range(MAX_KEYS):
+            demand.unknown_arguments(f"query:POST /v1/surface{surface:02}", [f"{i:04}" + "n" * 36])
+    for field in sorted(FORMAT_FIELDS):
+        for i in range(MAX_KEYS):
+            demand.refused_value("rest:POST /v1/convert", field, f"{i:04}" + "v" * 16)
+    for i in range(MAX_KEYS):
+        demand.unsupported_format(f"file.{i:04}abcdef")
+    demand.flush()
+    size = (tmp_path / ".demand" / STATE_FILE).stat().st_size
+    assert 4_000_000 < size < demand_module.MAX_STATE_BYTES / 3, size
+
+
+def test_a_counter_over_its_cap_on_disk_is_rewritten_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Capped in memory only, an oversized counter was read whole again at every start: the file
+    # was rewritten only when a request had been dropped (review 2026-12-02).
+    folder = tmp_path / ".demand"
+    folder.mkdir()
+    names = {f"name_{i:04}": 1 for i in range(MAX_KEYS + 50)}
+    saved = {"version": 1, "since": 1, "unknown_arguments": {"mcp:convert_to_parquet": names}}
+    (folder / STATE_FILE).write_text(json.dumps(saved))
+    DemandSignals(folder)
+    on_disk = state(folder)["unknown_arguments"]["mcp:convert_to_parquet"]
+    assert len(on_disk) == MAX_KEYS
+    assert on_disk[OTHER] == 51
+    writes: list[str] = []
+    real = demand_module._replace
+    monkeypatch.setattr(demand_module, "_replace", lambda p, t: (writes.append(t), real(p, t)))
+    DemandSignals(folder)  # a file this release wrote is not written again at a start
+    assert writes == []
 
 
 # ------------------------------------------------------------------ the published text

@@ -113,10 +113,12 @@ Module docstrings explain the why; read the one you are about to change.
   free `request_capability` tool / `POST /v1/feedback`. Every recorder is wrapped and never
   raises (a failure is logged by type); a counter holds at most 500 keys, then "(other)". Logged
   as `demand_signal`; `GET /v1/demand` behind `AIMART_ADMIN_TOKEN`, read with
-  `scripts/demand_report.py`. With a local store the report is kept across restarts in
-  `<artifact_dir>/.demand/state.json` (`artifacts.state_dir`; loaded at startup, saved
-  atomically at most every 5 s by the lifespan and at shutdown; request texts 30 days; an
-  unusable file starts afresh with one WARNING); with GCS it stays in memory.
+  `scripts/demand_report.py`. With `AIMART_DEMAND_STATE_DIR` set (on Modal `/artifacts/.demand`,
+  on the Volume; `Settings` refuses one inside the artifact directory that is not a dot-folder)
+  the report is kept across restarts in its `state.json` (loaded at startup, saved atomically at
+  most every 5 s by the lifespan and at shutdown; request texts 30 days; stale temporary copies
+  deleted at load; an unusable or oversized file starts afresh with one WARNING); unset, it
+  stays in memory.
 - `provenance.py`: ML-DSA-65 manifests and signatures for every hosted artifact.
 - `sources.py`: SSRF-safe URL fetch (validated IPs at connect time, re-checked redirects, port
   allow-list, size cap; spaces, controls and non-ASCII in a path, query or Location
@@ -141,8 +143,8 @@ Module docstrings explain the why; read the one you are about to change.
   `media_type` (Parquet when absent: records 0.2.0 wrote), and every artifact's bytes are
   `<id>/data.parquet` whatever their type; `put(..., media_type=, expires_at=)` lets a convert's
   export expire the same second as its Parquet. Every scan of the root goes through `_folders`,
-  which reads only artifact ids (`_ID`), so a dot-folder there (`.work`, the demand report's
-  `.demand` from `state_dir`) is never swept, evicted or counted against the budget.
+  which reads only artifact ids (`_ID`), so a dot-folder there (`.work`, and on Modal the demand
+  report's `.demand`) is never swept, evicted or counted against the budget.
 - `service.py`: `Service`, the **one** implementation of every operation, used by REST and MCP.
   `_job()` holds a job slot and `store.hold()` from before any input is fetched; all URL and
   base64 inputs of a call share one `max_input_bytes` budget; a queued call gives up when
@@ -806,7 +808,10 @@ neither is anything on a deployment without payments, where those checks do not 
 `demand_signal` line names the surface). `retention_policy()['logs']`, the published one-line
 summary, does not mention demand signals (it never did); `docs/privacy.md` lists them. The state
 file has a format version: a release that changes it makes an older one start the report afresh
-after a rollback, and overwrite the file.
+after a rollback, and overwrite the file. `output_formats` counts every conversion that ran,
+paid or not: one whose settlement then failed, or whose caller left, is counted too (the script,
+deploy/README.md and privacy.md say so); counting where the payment layer commits a call's
+outputs would count only sales.
 The docs read from main (SKILL.md, the recipes, README) are live at merge: merge, release and
 deploy together. Already broken before it, and filed apart: verify with `artifact_id` compares
 the stored record, not the bytes, though README, the guide, `verify_provenance` and `VerifyBody`

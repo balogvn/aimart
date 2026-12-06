@@ -97,6 +97,39 @@ def test_a_format_value_is_lowercased_and_kept_only_when_it_looks_like_a_format(
     assert format_value(value) == kept
 
 
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ("CSV", "csv (case)"),
+        ("Json", "json (case)"),
+        ("csv", "csv"),  # never refused, but never marked either
+        ("XML", "xml"),  # not offered in any case: the demand is for xml itself
+        ("C\u0130", OTHER),  # a dotted capital I lowercases to two characters
+    ],
+)
+def test_a_value_refused_only_for_its_capitals_is_marked_so(value: str, kept: str) -> None:
+    # Review 2026-12-02: the fields compare exactly, so 'CSV' is refused, and lowercased it was
+    # reported as 'csv' refused, a format the service offers.
+    assert format_value(value, ("parquet", "csv", "json")) == kept
+
+
+def test_a_refusal_for_capitals_is_counted_apart_on_every_format_field() -> None:
+    demand = DemandSignals()
+    body = {"url": "https://example.test/a.csv", "output_format": "CSV"}
+    both = refusal(ConvertBody, {**body, "options": {"format": "XLSX"}})
+    demand.invalid_fields(SURFACE, both, ConvertBody)
+    demand.invalid_fields(
+        SURFACE, refusal(ConvertBody, {**body, "output_format": "XML"}), ConvertBody
+    )
+    preview = refusal(PreviewBody, {"artifact_id": ARTIFACT, "format": "Markdown"})
+    demand.invalid_fields("rest:POST /v1/preview", preview, PreviewBody)
+    assert demand.snapshot()["refused_values"] == {
+        "format": {"markdown (case)": 1},
+        "options.format": {"xlsx (case)": 1},
+        "output_format": {"csv (case)": 1, "xml": 1},
+    }
+
+
 def test_a_refused_body_counts_names_and_format_values_never_other_values(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -140,6 +173,36 @@ def test_a_value_that_is_no_format_name_is_counted_as_other(
         )
     assert demand.snapshot()["refused_values"] == {"format": {OTHER: 1}}
     assert SECRET not in logged(caplog)
+
+
+def test_a_refusal_is_listed_once_and_never_when_it_is_huge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Review 2026-12-02: pydantic builds the whole list of problems, every input included,
+    # before one is read. A 13.9 MB body of 1,000,000 undeclared fields took 676 ms to list for
+    # the 400, and recording listed it again (590 ms), on the event loop paid calls share.
+    listed: list[int] = []
+    real = ValidationError.errors
+
+    def counted(self: ValidationError, **kwargs: Any) -> Any:
+        listed.append(self.error_count())
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(ValidationError, "errors", counted)
+    error = refusal(ConvertBody, {"url": "u", "a1": 1, "a2": 2, "output_format": "XML"})
+    demand = DemandSignals()
+    problems = error.errors(include_url=False)  # the list REST's 400 is built from
+    demand.invalid_fields(SURFACE, problems, ConvertBody)
+    assert listed == [3]  # the recorder read the caller's list, not the error again
+    assert demand.snapshot()["unknown_arguments"] == {SURFACE: {"a1": 1, "a2": 1}}
+    monkeypatch.setattr(demand_module, "_MAX_LISTED", 2)
+    demand.invalid_fields("mcp:convert_to_parquet", error, ConvertBody)  # MCP passes the error
+    assert listed == [3]  # more problems than _MAX_LISTED: not listed at all
+    assert "mcp:convert_to_parquet" not in demand.snapshot()["unknown_arguments"]
+    monkeypatch.setattr(demand_module, "_MAX_LISTED", 3)
+    demand.invalid_fields("mcp:convert_to_parquet", error, ConvertBody)
+    assert listed == [3, 3]
+    assert demand.snapshot()["unknown_arguments"]["mcp:convert_to_parquet"] == {"a1": 1, "a2": 1}
 
 
 def test_a_table_name_the_caller_chose_is_not_kept_as_part_of_a_name() -> None:

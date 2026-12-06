@@ -260,6 +260,17 @@ class Settings(BaseSettings):
         default=None,
         description="Bearer token for GET /v1/demand (demand signals). Unset: the endpoint is off.",
     )
+    demand_state_dir: Path | None = Field(
+        default=None,
+        description=(
+            "Where the demand report is kept across restarts and deploys (demand.py). Unset, it "
+            "is kept in memory and starts again with each start. Name only a folder that "
+            "outlives the instance: Modal's Volume (/artifacts/.demand, set by "
+            "deploy/modal_app.py), never Cloud Run's /tmp, which is the instance's memory. "
+            "Inside artifact_dir it must be a dot-folder, which the store never takes for an "
+            "artifact."
+        ),
+    )
 
     # ---------------------------------------------------------------- ops
     log_level: str = "INFO"
@@ -308,6 +319,17 @@ class Settings(BaseSettings):
         ):
             if not _PRICE.fullmatch(getattr(self, name)):
                 msg = f"AIMART_{name.upper()} must look like '$0.01'"
+                raise ValueError(msg)
+        state = self.demand_state_dir
+        if state is not None and state.is_relative_to(self.artifact_dir):
+            # The store's sweep and eviction read every folder there whose name could be an
+            # artifact id; a dot-folder never is one (artifacts._folders).
+            inside = state.relative_to(self.artifact_dir).parts
+            if not inside or not inside[0].startswith("."):
+                msg = (
+                    "AIMART_DEMAND_STATE_DIR inside AIMART_ARTIFACT_DIR must be a dot-folder "
+                    "such as .demand, which the artifact store never takes for an artifact"
+                )
                 raise ValueError(msg)
         # A missing payee is checked by the HTTP app factory, not here: the local stdio MCP mode
         # never takes payment and must start with no environment at all.

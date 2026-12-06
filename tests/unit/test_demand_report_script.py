@@ -15,6 +15,7 @@ Keychain test replaces it. The report's contents are synthetic.
 from __future__ import annotations
 
 import ast
+import http.client
 import importlib.util
 import json
 import os
@@ -47,7 +48,10 @@ CANNED: dict[str, Any] = {
         "query:POST /v1/convert": {"output_format": 2},
         "mcp:convert_to_parquet": {"sheet_name": 5, "(other)": 1},
     },
-    "refused_values": {"options.format": {"sqlite": 1}, "output_format": {"xml": 3, "pdf": 4}},
+    "refused_values": {
+        "options.format": {"sqlite": 1},
+        "output_format": {"xml": 3, "pdf": 4, "csv (case)": 2},
+    },
     "output_formats": {"csv": 3, "parquet": 9},
     "capability_requests_total": 3,
     "capability_requests_recent": [
@@ -137,8 +141,14 @@ def test_the_summary_is_sorted_plain_english(script: Any) -> None:
     refused = text.split("Format values refused, by field:")[1].split("\n\n")[0]
     assert refused.index("output_format (convert's export)") < refused.index("options.format")
     assert refused.index("pdf") < refused.index("xml")
-    exports = text.split("Export formats chosen")[1].split("\n\n")[0]
-    assert "(12 in all)" in exports
+    # A format the service offers, refused for its capitals (review 2026-12-02): it used to
+    # read as 'csv' refused, which the owner could only take for a bug.
+    assert "2  csv, sent with capital letters: offered, but taken only as csv" in refused
+    # Was "Export formats chosen by successful conversions (12 in all)": they are counted when
+    # a conversion finishes, before its payment settles, so a call whose settlement then
+    # failed counts too (review 2026-12-02).
+    exports = text.split("Export formats asked for by conversions that ran")[1].split("\n\n")[0]
+    assert "(12 in all, counted before each payment settled)" in exports
     assert "9  parquet only (no export)  (75%)" in exports
     assert "3  csv  (25%)" in exports
     requests = text.split("What agents asked for in their own words")[1]
@@ -204,6 +214,103 @@ def test_a_report_that_cannot_be_read_says_why_without_the_token(
     assert says in err
     assert out == ""
     assert TOKEN not in out + err
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        ValueError(f"Invalid header value b'Bearer {TOKEN}'"),  # http.client's own wording
+        UnicodeEncodeError("latin-1", TOKEN, 3, 4, "ordinal not in range(256)"),
+        http.client.IncompleteRead(TOKEN.encode()),
+    ],
+    ids=["header-refused", "not-latin-1", "cut-short"],
+)
+def test_a_request_that_cannot_be_sent_says_so_without_the_token(
+    script: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raised: Exception,
+) -> None:
+    # Review 2026-12-02: fetch caught only HTTPError, URLError and OSError, so http.client's
+    # ValueError reached Python's traceback, whose last line quoted the whole header.
+    monkeypatch.setenv("AIMART_ADMIN_TOKEN", TOKEN)
+    serve(script, monkeypatch, raised)
+    assert script.main([BASE]) == 1
+    out, err = capsys.readouterr()
+    assert f"Could not ask {BASE} ({type(raised).__name__})" in err
+    assert TOKEN not in out + err
+
+
+FIRST_HALF = "synthetic0token0first0half"
+SECOND_HALF = "synthetic0token0second0half"
+
+
+@pytest.mark.parametrize(
+    ("cut", "says"),
+    [
+        ("\n", "a line break"),
+        ("\r", "a line break"),
+        ("\r\n", "a line break"),
+        (" ", "a space"),
+        ("\t", "a space"),
+        ("’", "a character other than plain letters, digits and punctuation"),
+    ],
+    ids=["lf", "cr", "crlf", "space", "tab", "quote-mark"],
+)
+def test_a_token_pasted_with_a_line_break_is_refused_and_never_shown(
+    local_server: Any, cut: str, says: str
+) -> None:
+    """Review 2026-12-02: a token pasted across two lines was stripped at its ends only, and
+    http.client refused its header with a ValueError quoting it; the traceback printed both
+    halves (in the chat, when the script ran from the Run button). Now refused before anything
+    is sent, saying what is wrong and never what the token is."""
+    base, seen = local_server()
+    token = FIRST_HALF + cut + SECOND_HALF
+    env = {"PATH": os.environ.get("PATH", ""), "AIMART_ADMIN_TOKEN": token}
+    done = subprocess.run(  # the real script, as the owner runs it
+        [sys.executable, "-I", "-S", str(SCRIPT), base],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    printed = done.stdout + done.stderr
+    assert done.returncode == 2, printed
+    assert f"AIMART_ADMIN_TOKEN holds {says} inside it, so it was not used" in done.stderr
+    assert FIRST_HALF not in printed
+    assert SECOND_HALF not in printed
+    assert "Traceback" not in printed
+    assert seen == []  # nothing was sent
+
+
+def test_a_keychain_or_typed_token_with_a_break_inside_is_refused_too(
+    script: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AIMART_ADMIN_TOKEN", raising=False)
+    monkeypatch.setattr(script.sys, "platform", "darwin")
+    monkeypatch.setattr(script.shutil, "which", lambda _: "/usr/bin/security")
+
+    def keychain(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, stdout=f"{FIRST_HALF}\n{SECOND_HALF}\n")
+
+    monkeypatch.setattr(subprocess, "run", keychain)
+    with pytest.raises(script.ReportError) as refused:
+        script.admin_token()
+    message = str(refused.value)
+    assert message.startswith("The Keychain item aimart-admin-token holds a line break inside")
+    assert FIRST_HALF not in message
+    assert SECOND_HALF not in message
+
+    def missing(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 44, stdout="", stderr="not found")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+    monkeypatch.setattr(script.getpass, "getpass", lambda _: f" {FIRST_HALF}\x00{SECOND_HALF} ")
+    with pytest.raises(script.ReportError, match="The token you typed holds a control character"):
+        script.admin_token()
+    with pytest.raises(script.ReportError, match="holds a control character"):
+        script.usable(f"{FIRST_HALF}\x7f{SECOND_HALF}", "AIMART_ADMIN_TOKEN")
 
 
 def test_the_token_comes_from_the_environment_then_the_keychain_then_a_prompt(

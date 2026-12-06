@@ -11,9 +11,13 @@ host keeps, and the counters behind ``GET /v1/demand``):
   is kept as "(other)".
 * ``refused_value``: a format field (convert's ``output_format``, ``options.format``, preview's
   and query's ``format``) refused for its value. The value is kept lowercased only when it
-  looks like a format name, else as "(other)"; no other field's value is ever kept.
-* ``output_format``: what each successful conversion asked for ("parquet": no export), so the
-  share of paid conversions that want each export shows.
+  looks like a format name, else as "(other)"; no other field's value is ever kept. A value
+  the field offers, refused only for its capitals ('CSV'), is kept as 'csv (case)': lowercased
+  alone it read as a refusal of a format the service offers.
+* ``output_format``: what each conversion that ran asked for ("parquet": no export), so the
+  share of conversions that want each export shows. Counted when the conversion finishes,
+  before its payment settles: a call whose settlement then fails, or whose client has gone,
+  counts too (AGENTS.md, known gaps).
 * ``capability_request``: an agent says, in its own words, what it needed and what it would
   pay, through the free ``request_capability`` tool or ``POST /v1/feedback``.
 
@@ -25,15 +29,19 @@ Every counter holds at most ``MAX_KEYS`` keys; later keys are counted as "(other
 cannot grow it. Recording never raises and never changes a response: each recorder is wrapped
 (``_never_raises``) and a failure is logged by its type alone, never with the values.
 
-Kept across restarts and deploys when the artifact store is a local disk (Modal's Volume): the
-counts, ``since`` and the recent requests live in ``<artifact_dir>/.demand/state.json``, a
-dot-folder no listing of the store reads (``artifacts.state_dir``). Loaded at startup, saved
-atomically (a temporary file, then ``os.replace``) at most every ``SAVE_INTERVAL_S`` while
-something changed, and once more at shutdown (the app's lifespan calls ``flush``). A request's
-text is kept ``RETENTION_DAYS`` days; the counts hold only names and sanitized format values,
-and are kept. A missing file starts the report; an unusable one starts it again, with one
-WARNING that names the problem and never the content. With the GCS store (Cloud Run, whose
-local disk is the instance's memory) the report stays in memory, as before.
+Kept across restarts and deploys when the deployment names a folder that outlives the instance,
+``AIMART_DEMAND_STATE_DIR`` (on Modal ``/artifacts/.demand``, on the Volume, a dot-folder no
+listing of the store reads): the counts, ``since`` and the recent requests live in its
+``state.json``. The setting decides, not the store's type: Cloud Run's local disk is the
+instance's memory, bucket or not, and until 2026-12-02 any local store kept the file and the
+report said "kept across restarts and deploys" there too. Loaded at startup (refused over
+``MAX_STATE_BYTES``), saved atomically (a temporary file, then ``os.replace``) at most every
+``SAVE_INTERVAL_S`` while something changed, and once more at shutdown (the app's lifespan
+calls ``flush``); a temporary file that a killed container left behind is deleted once it is
+``ORPHAN_AGE_S`` old. A request's text is deleted ``RETENTION_DAYS`` days after it was sent, by
+the running service; the counts hold only names and sanitized format values, and are kept. A
+missing file starts the report; an unusable one starts it again, with one WARNING that names
+the problem and never the content. Without the setting the report stays in memory.
 
 Read it with ``scripts/demand_report.py`` (``GET /v1/demand``, behind ``AIMART_ADMIN_TOKEN``), or
 the log lines on the host (``jsonPayload.msg="demand_signal"``), which are the other record.
@@ -46,6 +54,7 @@ import functools
 import itertools
 import json
 import logging
+import os
 import re
 import secrets
 import tempfile
@@ -58,7 +67,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 log = logging.getLogger("aimart.demand")
 
@@ -73,13 +82,23 @@ RETENTION_DAYS = 30  # how long a capability request's text is kept
 SAVE_INTERVAL_S = 5.0
 STATE_FILE = "state.json"
 STATE_VERSION = 1  # a future format must stay readable here, or a rollback starts afresh
+# Over three times the largest file this release writes (4.8 MB: 200 requests of the longest
+# texts in astral characters, which JSON writes as 12 bytes each, and every counter full;
+# test_demand_state.py builds it). A larger one is refused unread (``_read``).
+MAX_STATE_BYTES = 16 * 1024 * 1024
+ORPHAN_AGE_S = 300.0  # a save's temporary file this old is no save in progress
+ORPHAN_CHECK_S = 60.0  # how often flush looks for one
+CASE = " (case)"  # marks a value the field offers, refused only for its capitals
 # The fields whose refused value is recorded: they name a format, never the caller's data.
 FORMAT_FIELDS = frozenset({"output_format", "options.format", "format"})
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 _VALUE = re.compile(r"[a-z0-9_.+-]{1,20}")
 _SURFACE = re.compile(r"[a-z]{1,8}:[A-Za-z0-9_./ -]{1,64}")
+_QUOTED = re.compile(r"'([^']*)'")  # the values in a literal or enum error's ctx['expected']
 _KEYS = frozenset({"(none)", OTHER})  # extension_of's keys that are no extension
 _MAX_ERRORS = 100  # validation errors read from one refusal: pydantic lists every one
+_MAX_LISTED = 10_000  # a refusal with more is not listed again (invalid_fields)
+_TMP_PREFIX, _TMP_SUFFIX = ".state-", ".tmp"  # _replace's temporary file
 _DAY_S = 86_400
 
 
@@ -160,13 +179,25 @@ def argument_name(name: object) -> str:
     return name if isinstance(name, str) and _NAME.fullmatch(name) else OTHER
 
 
-def format_value(value: object) -> str:
-    """A refused format value as recorded: lowercased when it looks like a format, else OTHER."""
+def format_value(value: object, offered: Collection[str] = ()) -> str:
+    """A refused format value as recorded: lowercased when it looks like a format, else OTHER.
+
+    A value whose lowercase is among the field's ``offered`` values was refused for its
+    capitals alone (the fields compare exactly), and is kept with CASE: 'CSV' is 'csv (case)'.
+    Lowercased alone it read as a refusal of csv, a format the service offers, and hid the
+    demand there is to fix: agents that write it in capitals (review 2026-12-02).
+    """
     if isinstance(value, str) and len(value) <= 20:  # never lowercase a megabyte of text
         lowered = value.lower()
         if _VALUE.fullmatch(lowered):
-            return lowered
+            return lowered + CASE if lowered != value and lowered in offered else lowered
     return OTHER
+
+
+def _saved_value(key: str) -> str:
+    """A refused value read back from the file, as ``format_value`` records one."""
+    value = key.removesuffix(CASE)
+    return key if value != key and _VALUE.fullmatch(value) else format_value(key)
 
 
 def _surface(surface: str) -> str:
@@ -259,6 +290,8 @@ class DemandSignals:
         self._file = None if state_dir is None else state_dir / STATE_FILE
         self._dirty = False
         self._save_failing = False
+        self._orphans_checked = float("-inf")
+        self._orphan_failing = False
         if self._file is not None:
             self._load(self._file)
             self.flush()  # a first start keeps `since` at once; an unusable file is replaced
@@ -304,12 +337,14 @@ class DemandSignals:
         log.info("demand_signal", extra=extra)
 
     @_never_raises
-    def refused_value(self, surface: str, field: str, value: object) -> None:
-        """A format field's refused value (``format_value``). Any other field is not recorded:
-        its value can be the caller's data."""
+    def refused_value(
+        self, surface: str, field: str, value: object, offered: Collection[str] = ()
+    ) -> None:
+        """A format field's refused value (``format_value``; ``offered``, the values the field
+        takes). Any other field is not recorded: its value can be the caller's data."""
         if field not in FORMAT_FIELDS:
             return
-        where, shown = _surface(surface), format_value(value)
+        where, shown = _surface(surface), format_value(value, offered)
         with self._lock:
             _count_in(self._refused, field, shown)
             self._dirty = True
@@ -331,7 +366,7 @@ class DemandSignals:
     def invalid_fields(
         self,
         surface: str,
-        error: ValidationError,
+        error: ValidationError | Sequence[Mapping[str, Any]],
         schema: type[BaseModel] | Mapping[str, Any],
         *,
         prefix: Sequence[str] = (),
@@ -339,19 +374,35 @@ class DemandSignals:
         """What a validation error refused: the names of fields ``schema`` does not take
         (``extra_forbidden``) and the values of format fields (a literal or enum refused).
 
+        ``error`` is the refusal's list of problems when the caller has one already (REST's 400
+        lists them), else its ValidationError, listed here only when it holds at most
+        ``_MAX_LISTED`` problems: pydantic builds the whole list, every input included, before
+        one is read. A 13.9 MB body of 1,000,000 undeclared fields took 590 ms to list a second
+        time, on the event loop paid calls share (review 2026-12-02); a call that broken is no
+        agent's request, and is not counted.
+
         ``schema`` is the model, or the JSON schema, that refused them: it says which names on a
         field's path are declared ones. ``prefix`` is the path ``error`` was raised under (the
         upload form's ``options``, a JSON string validated on its own).
         """
+        if isinstance(error, ValidationError):
+            if error.error_count() > _MAX_LISTED:
+                return
+            problems: Iterable[Mapping[str, Any]] = error.errors(include_url=False)
+        else:
+            problems = error
         declared = _model_names(schema) if isinstance(schema, type) else _schema_names(schema)
         names: list[str] = []
-        for problem in itertools.islice(error.errors(include_url=False), _MAX_ERRORS):
+        for problem in itertools.islice(problems, _MAX_ERRORS):
             loc = problem.get("loc", ())
             if problem.get("type") == "extra_forbidden":
                 names.append(_refused_name(loc, declared, prefix))
             elif problem.get("type") in {"literal_error", "enum"}:
                 field = ".".join([*prefix, *(str(part) for part in loc)])
-                self.refused_value(surface, field, problem.get("input"))
+                context = problem.get("ctx")
+                expected = context.get("expected") if isinstance(context, dict) else None
+                offered = _QUOTED.findall(expected) if isinstance(expected, str) else ()
+                self.refused_value(surface, field, problem.get("input"), offered)
         if names:
             self.unknown_arguments(surface, names)
 
@@ -400,6 +451,7 @@ class DemandSignals:
         if self._file is None:
             return
         with self._saving:
+            self._drop_orphans(self._file.parent, time.time())
             try:
                 with self._lock:
                     self._prune(time.time())
@@ -421,6 +473,37 @@ class DemandSignals:
             if self._save_failing:
                 self._save_failing = False
                 log.info("demand report saved again")
+
+    def _drop_orphans(self, folder: Path, now: float) -> None:
+        """Delete what a save cut short left in ``folder``, at most every ORPHAN_CHECK_S.
+
+        A container killed between ``_replace``'s write and its rename (out of memory, or the
+        host's stop deadline during the shutdown save) leaves its temporary file: the whole
+        report, request texts included, which nothing read or deleted, so a text outlived its
+        30 days (review 2026-12-02). One younger than ORPHAN_AGE_S may be another container's
+        save in progress (a deploy's two containers share the Volume). Holds ``_saving``, so
+        never this one's own. Never raises; a failure is one WARNING, by type.
+        """
+        if now - self._orphans_checked < ORPHAN_CHECK_S:
+            return
+        self._orphans_checked = now
+        failed: OSError | None = None
+        try:
+            found = list(folder.glob(f"{_TMP_PREFIX}*{_TMP_SUFFIX}"))
+        except OSError as exc:
+            found, failed = [], exc
+        for path in found:
+            try:
+                if now - path.lstat().st_mtime > ORPHAN_AGE_S:
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                failed = exc
+        if failed is not None and not self._orphan_failing:
+            self._orphan_failing = True
+            log.warning(
+                "demand report: a cut-short save's file not deleted",
+                extra={"error": type(failed).__name__},
+            )
 
     def _prune(self, now: float) -> None:
         """Drop the requests older than RETENTION_DAYS. Holds ``_lock``."""
@@ -447,15 +530,23 @@ class DemandSignals:
     def _load(self, path: Path) -> None:
         """The saved report, or a fresh one. Never fails startup."""
         try:
-            text = path.read_text(encoding="utf-8")
+            raw = _read(path)
         except FileNotFoundError:
             self._dirty = True  # the first start: save `since` now, so a restart keeps it
             return
-        except (OSError, UnicodeError) as exc:
+        except OSError as exc:
             self._start_again(f"it cannot be read ({type(exc).__name__})")
             return
+        except _Unusable as exc:
+            self._start_again(exc.problem)
+            return
         try:
-            self._restore(_parse(text))
+            saved, data = _parse(raw)
+            self._restore(saved)
+            # Keys folded into OTHER, values sanitized, requests past their 30 days or beyond the
+            # latest 200: the file still holds them, and every start would read them again (an
+            # oversized counter was capped in memory, never on disk). Saved at once instead.
+            self._dirty = _holds_more(data, self._state())
         except _Unusable as exc:
             self._start_again(exc.problem)
         except Exception as exc:  # noqa: BLE001 - a bug here must not stop the service starting
@@ -484,7 +575,7 @@ class DemandSignals:
         for field, values in sorted(saved.refused_values.items()):
             if field in FORMAT_FIELDS:
                 for value, n in _by_count(values):
-                    _count_in(self._refused, field, format_value(value), n)
+                    _count_in(self._refused, field, _saved_value(value), n)
         for fmt, n in _by_count(saved.output_formats):
             _count(self._outputs, format_value(fmt), n)
         self._request_count = saved.capability_requests_total
@@ -492,8 +583,6 @@ class DemandSignals:
         recent = sorted(
             (r for r in saved.capability_requests if r.at >= cutoff), key=lambda r: r.at
         )
-        if len(recent) != len(saved.capability_requests) or len(recent) > _RECENT_REQUESTS:
-            self._dirty = True  # the file still holds what was just dropped
         self._requests.extend(_request(r.id, r.at, r) for r in recent[-_RECENT_REQUESTS:])
 
 
@@ -502,14 +591,40 @@ def _by_count(counts: Mapping[str, int]) -> Iterable[tuple[str, int]]:
     return ((key, n) for key, n in _ranked(counts).items() if n > 0)
 
 
+def _holds_more(data: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
+    """Whether the file (``data``) holds what the report restored from it did not keep. A key
+    this release does not read is left alone: a later release's, kept until the next save."""
+    return any(key in data and data[key] != value for key, value in state.items())
+
+
+def _read(path: Path) -> bytes:
+    """The file's bytes, refused (``_Unusable``) unread over MAX_STATE_BYTES.
+
+    It is parsed whole before the service answers anything, at about 12 bytes of memory a byte
+    of file (48 MB of 3,000,000 keys took 4.4 s and 572 MB), so a file of 150 MB or more (a hand
+    edit, a restore, a later release's bug) stopped every start at Modal's 2 GiB limit, and the
+    paid service crash-looped (review 2026-12-02).
+    """
+    with path.open("rb") as file:
+        size = os.fstat(file.fileno()).st_size
+        raw = file.read(MAX_STATE_BYTES + 1) if size <= MAX_STATE_BYTES else b""
+    if max(size, len(raw)) > MAX_STATE_BYTES:
+        raise _Unusable(
+            f"it holds {max(size, len(raw)):,} bytes, more than the {MAX_STATE_BYTES:,} this "
+            "release reads"
+        )
+    return raw
+
+
 def _replace(path: Path, text: str) -> None:
     """Write ``text`` to ``path`` atomically: a reader sees the old file or the new, never half.
 
     The temporary file's name is unique: during a deploy two containers share the Volume.
-    ``mkstemp`` makes it readable by this user only, and the replace keeps that.
+    ``mkstemp`` makes it readable by this user only, and the replace keeps that. A kill between
+    the write and the rename leaves it behind: ``DemandSignals._drop_orphans`` deletes it.
     """
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle, name = tempfile.mkstemp(dir=path.parent, prefix=".state-", suffix=".tmp")
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=_TMP_PREFIX, suffix=_TMP_SUFFIX)
     tmp = Path(name)
     try:
         with open(handle, "w", encoding="utf-8") as out:  # noqa: PTH123 - mkstemp's descriptor
@@ -559,10 +674,14 @@ class _Saved(BaseModel):
     capability_requests: list[_SavedRequest] = Field(default_factory=list)
 
 
-def _parse(text: str) -> _Saved:
-    """The saved report, or ``_Unusable`` naming what is wrong with it, never what it holds:
-    it holds agents' own words. Pydantic's messages quote the input, so only names of this
-    format's own fields are named."""
+def _parse(raw: bytes) -> tuple[_Saved, dict[str, Any]]:
+    """The saved report, as read and as parsed, or ``_Unusable`` naming what is wrong with it,
+    never what it holds: it holds agents' own words. Pydantic's messages quote the input, so
+    only names of this format's own fields are named."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _Unusable(f"it cannot be read ({type(exc).__name__})") from None
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:  # its msg is the parser's, its position a number
@@ -581,7 +700,7 @@ def _parse(text: str) -> _Saved:
             )
         raise _Unusable("it has no format version")
     try:
-        return _Saved.model_validate(data)
+        return _Saved.model_validate(data), data
     except ValidationError as exc:
         fields = sorted(
             {

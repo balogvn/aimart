@@ -15,7 +15,11 @@ from __future__ import annotations
 
 import ast
 import base64
+import logging
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,7 +29,9 @@ import yaml
 import aimart_testkit as kit
 from aimart_parquet.artifacts import build_store
 from aimart_parquet.config import PAYMENT_WINDOW_S, SETTLE_MARGIN_S, Settings
+from aimart_parquet.demand import CapabilityRequest, DemandSignals
 from aimart_parquet.engine.models import ConvertOptions
+from aimart_parquet.logs import JsonFormatter
 from aimart_parquet.service import Service, SourceRef
 
 if TYPE_CHECKING:
@@ -166,14 +172,105 @@ def test_the_selftest_runs_before_the_address_check() -> None:
     assert "set AIMART_PUBLIC_BASE_URL (and PRODUCTION_URL) to" in script
 
 
-def test_a_failed_deploy_prints_the_apps_log_without_the_access_log() -> None:
+# Synthetic stand-ins for what agents send: neither may reach a public CI log.
+AGENTS_WORDS = "SYNTHETIC agent words: convert our payroll export"
+CHOSEN_NAME = "synthetic_caller_chosen_name"
+
+
+def _app_log(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What the deployed app writes, one line per record as its own formatter writes them: each
+    demand signal from the real recorders, the access log, an INFO line, this service's
+    warnings and errors, another library's warning, and a crash at start (not JSON)."""
+    with caplog.at_level(logging.INFO):
+        logging.getLogger("aimart.access").info(
+            "request", extra={"path": "/v1/convert?synthetic-caller-path", "status": 400}
+        )
+        logging.getLogger("aimart").info("started", extra={"version": "0.0.0"})
+        demand = DemandSignals()
+        demand.unknown_arguments("mcp:convert_to_parquet", [CHOSEN_NAME])
+        demand.refused_value("rest:POST /v1/convert", "output_format", "xml")
+        demand.output_format("csv")
+        demand.capability_request(CapabilityRequest(task=AGENTS_WORDS, agent="synthetic-agent"))
+        logging.getLogger("aimart.demand").warning("demand report not saved", extra={"error": "x"})
+        logging.getLogger("aimart.payments").warning(
+            "facilitator skipped", extra={"url": "https://facilitator.invalid", "error": "E"}
+        )
+        try:
+            raise OSError("synthetic disk full")  # a logged exception, as in production
+        except OSError:
+            logging.getLogger("aimart.artifacts").exception("artifact sweep failed")
+        logging.getLogger("mcp.server.transport_security").warning(
+            "Invalid Host header: %s", "synthetic-caller-host.test"
+        )
+    lines = [JsonFormatter().format(record) for record in caplog.records]
+    return [
+        *lines,
+        "Traceback (most recent call last):",
+        '  File "/root/aimart_parquet/api/app.py", line 1, in create_app',
+        "RuntimeError: synthetic crash at start",
+    ]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_a_failed_deploy_prints_errors_but_no_demand_data_or_access_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """deploy-modal.yml prints ``--logs`` when a step fails, into a log anyone can read.
+
+    Before 2026-12-02 its filter dropped only the access log (this test then checked that one
+    grep was in the script): every demand_signal line of the last 20 minutes, agents' own
+    request_capability words and the argument names they chose, was printed there by any
+    failed deploy. It now runs the real script over the app's own log lines and keeps only
+    what says why a deploy failed."""
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     [logs] = [s for s in workflow["jobs"]["deploy"]["steps"] if "--logs" in s.get("run", "")]
     assert logs["if"] == "failure()"
     assert logs["run"] == "deploy/modal-deploy.sh --logs"
-    script = SCRIPT.read_text(encoding="utf-8")
-    # Other callers' request paths have no place in a public CI log.
-    assert """grep -v '"aimart.access"'""" in script
+
+    written = _app_log(caplog)
+    assert sum('"logger": "aimart.demand"' in line for line in written) == 5  # proves something
+    canned = tmp_path / "modal-app.log"
+    canned.write_text("\n".join(written) + "\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_uv = bin_dir / "uv"  # stands in for `uv run ... modal app logs`, and nothing else
+    fake_uv.write_text(
+        '#!/bin/sh\ncase " $* " in\n'
+        '  *" modal app logs aimart-parquet "*) cat "$CANNED_LOG" ;;\n'
+        '  *) echo "unexpected uv call: $*" >&2; exit 99 ;;\nesac\n',
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "CANNED_LOG": str(canned),
+        "AIMART_PUBLIC_BASE_URL": "https://someone--aimart-parquet.modal.run",
+        "AIMART_PAY_TO_EVM": "0x" + "aB" * 20,
+        "MODAL_TOKEN_ID": "ak-" + "A1b2C3" * 4,
+        "MODAL_TOKEN_SECRET": "as-" + "Z9y8X7" * 4,
+    }
+    done = subprocess.run(
+        ["bash", str(SCRIPT), "--logs"], env=env, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    printed = done.stdout + done.stderr
+    for private in (
+        AGENTS_WORDS,
+        CHOSEN_NAME,
+        '"aimart.demand"',
+        "demand_signal",
+        "synthetic-caller-path",  # the access log
+        "synthetic-caller-host.test",  # another library's line, quoting a caller's header
+        '"msg": "started"',  # INFO
+    ):
+        assert private not in printed, private
+    for kept in (
+        '"msg": "facilitator skipped"',
+        '"msg": "artifact sweep failed"',
+        "OSError: synthetic disk full",
+        "RuntimeError: synthetic crash at start",
+    ):
+        assert kept in printed, kept
 
 
 def test_the_release_passes_the_modal_token_to_the_called_deploy() -> None:

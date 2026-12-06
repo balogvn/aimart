@@ -5,7 +5,7 @@
 #   AIMART_PAY_TO_EVM=0x... deploy/modal-deploy.sh
 #
 #   deploy/modal-deploy.sh --check    # check the inputs only: nothing is built, Modal is not called
-#   deploy/modal-deploy.sh --logs     # the deployed app's recent log lines, without the access log
+#   deploy/modal-deploy.sh --logs     # the deployed app's recent warnings, errors and crash output
 #
 # AIMART_PUBLIC_BASE_URL is the address Modal serves the app at. It is not known before the first
 # deploy (a workspace's addresses may carry a region, e.g. ...us-east.modal.run): that deploy
@@ -162,10 +162,17 @@ if [ "${1:-}" = "--check" ]; then exit 0; fi
 with_modal=(uv run --no-project --python 3.13 --with "modal==${MODAL_VERSION}")
 
 if [ "${1:-}" = "--logs" ]; then
-  # What the app logged lately (an error's type and frames, a crash at start). Without the access
-  # log: other callers' request paths have no place in a public CI log.
+  # What says why a deploy failed, for deploy-modal.yml's failure step, whose log is public:
+  # Python's own output (a crash at start prints a traceback, not a JSON line) and this
+  # service's WARNING and ERROR lines (an error's type and frames). Never an INFO line, another
+  # library's line, the access log or the demand report's lines at any level: other callers'
+  # request paths and headers, and what agents wrote (demand_signal lines carry their
+  # request_capability text and the argument names they chose), stay on modal.com, where only
+  # the workspace reads them. Until 2026-12-02 only the access log was left out, so a failed
+  # deploy printed every demand_signal line of the last 20 minutes here.
   "${with_modal[@]}" modal app logs aimart-parquet --since 20m --tail 500 \
-    | grep -v '"aimart.access"' | tail -n 150 || true
+    | awk '!/"logger": *"/ || (/"logger": *"aimart[".]/ && !/"logger": *"aimart\.(access|demand)[".]/ && !/"level": *"(debug|info)"/)' \
+    | tail -n 150 || true
   exit 0
 fi
 

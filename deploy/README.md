@@ -132,8 +132,10 @@ stopping a job), checks that Modal serves the app at `AIMART_PUBLIC_BASE_URL`, t
 the public URL as the Cloud Run deploy does. The first run usually stops at the address check:
 it prints the address Modal serves the app at; set `AIMART_PUBLIC_BASE_URL` and `PRODUCTION_URL`
 to it and run the workflow again (the service names itself by that address in every price quote
-and download link). When a step fails, the run prints what the app logged, without its access
-log (`deploy/modal-deploy.sh --logs`).
+and download link). When a step fails, the run prints the app's recent warnings, errors and
+crash output (`deploy/modal-deploy.sh --logs`), and nothing else: the run's log is public, so
+the access log, INFO lines, other libraries' lines and every `demand_signal` line (what agents
+wrote) stay in the app's **Logs** on modal.com.
 
 By hand: `modal token new` once, then
 `AIMART_PUBLIC_BASE_URL=https://<workspace>--aimart-parquet.modal.run AIMART_PAY_TO_EVM=0x... deploy/modal-deploy.sh`.
@@ -570,8 +572,9 @@ by default), so Cloud Logging indexes the fields.
 
 The report says what agents tried to buy: the file types refused, the names of arguments the
 service does not take (never what they held), the format values it does not offer, which
-export formats successful conversions chose, and what agents asked for in their own words
-through `request_capability`. Each signal is also logged as a `demand_signal` line; without a
+export formats the conversions that ran chose (paid or not: a conversion whose payment then
+failed is counted too), and what agents asked for in their own words through
+`request_capability`. Each signal is also logged as a `demand_signal` line; without a
 token, those log lines are the interface ([docs/discovery.md](../docs/discovery.md)): on
 modal.com, open the app's **Logs** and search for `demand_signal`. The report holds what agents
 wrote, in their own words, so it stays private: never in a GitHub Actions log, which is public

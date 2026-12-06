@@ -7,7 +7,9 @@ The address is the first argument, else ``AIMART_PUBLIC_BASE_URL``. The admin to
 ``AIMART_ADMIN_TOKEN``, else the macOS Keychain item ``aimart-admin-token`` (deploy/README.md,
 "Demand report"), else a hidden prompt. It is sent only in the Authorization header, only over
 https (or to this machine), and never to another address: a redirect is refused, since urllib
-would repeat the header to wherever it points. Nothing here prints it.
+would repeat the header to wherever it points. Nothing here prints it, and a token holding a
+line break, a space or any other character than plain letters, digits and punctuation is
+refused before anything is sent (http.client's own refusal quotes the whole header).
 
 The report holds agents' own words, so read it in a terminal of your own: never in a GitHub
 Actions log, which is public for this repository.
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import datetime
 import getpass
+import http.client
 import json
 import os
 import shutil
@@ -47,6 +50,7 @@ FIELDS = {
     "options.format": "options.format (how to read the input)",
     "format": "format (preview and query results)",
 }
+CASE = " (case)"  # demand.py: a value the field offers, refused only for its capitals
 
 
 class ReportError(Exception):
@@ -98,10 +102,14 @@ def keychain_token() -> str | None:
 
 
 def admin_token() -> str:
-    """AIMART_ADMIN_TOKEN, else the Keychain, else a hidden prompt."""
-    token = os.environ.get("AIMART_ADMIN_TOKEN", "").strip() or keychain_token()
+    """AIMART_ADMIN_TOKEN, else the Keychain, else a hidden prompt; refused, never shown, when
+    it cannot go in a header as it is (``usable``)."""
+    token = os.environ.get("AIMART_ADMIN_TOKEN", "").strip()
     if token:
-        return token
+        return usable(token, "AIMART_ADMIN_TOKEN")
+    token = keychain_token() or ""
+    if token:
+        return usable(token, f"The Keychain item {KEYCHAIN_ITEM}")
     try:
         token = getpass.getpass("Admin token (what you type is hidden): ").strip()
     except (EOFError, KeyboardInterrupt):
@@ -110,7 +118,31 @@ def admin_token() -> str:
         raise ReportError(
             "No admin token: set AIMART_ADMIN_TOKEN, keep it in the Keychain, or type it."
         )
-    return token
+    return usable(token, "The token you typed")
+
+
+def usable(token: str, source: str) -> str:
+    """``token`` when it is one line of visible ASCII, as every token this service makes is.
+
+    Anything else inside it was pasted with it. A line break used to reach http.client, which
+    refuses such a header with a ValueError quoting the whole value, and Python printed that
+    traceback: the token, in the terminal or in the chat that ran the script (review
+    2026-12-02). Refused here, with what is wrong and never the token.
+    """
+    if all("!" <= ch <= "~" for ch in token):
+        return token
+    if any(ch in "\r\n" for ch in token):
+        problem = "a line break"
+    elif any(ch.isspace() for ch in token):
+        problem = "a space"
+    elif any(ch < " " or ch == "\x7f" for ch in token):
+        problem = "a control character"
+    else:
+        problem = "a character other than plain letters, digits and punctuation"
+    raise ReportError(
+        f"{source} holds {problem} inside it, so it was not used (nor shown): set it to the "
+        f"token alone, on one line. It has {len(token)} characters."
+    )
 
 
 def fetch(base: str, token: str) -> dict[str, Any]:
@@ -139,6 +171,12 @@ def fetch(base: str, token: str) -> dict[str, Any]:
     except (urllib.error.URLError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         raise ReportError(f"Could not reach {base}: {reason}") from None
+    except (ValueError, http.client.HTTPException) as exc:
+        # http.client's refusal of a header value quotes the whole value, the token: only the
+        # error's type is shown (usable() refuses such a token first).
+        raise ReportError(
+            f"Could not ask {base} ({type(exc).__name__}); check the address and the token."
+        ) from None
     try:
         report = json.loads(body)
     except ValueError:
@@ -180,6 +218,14 @@ def _when(at: object) -> str:
         return "(no time)"
     moment = datetime.datetime.fromtimestamp(at, tz=datetime.timezone.utc)  # noqa: UP017 - 3.9
     return moment.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _value(name: str) -> str:
+    """A refused format value as the owner reads it."""
+    if name.endswith(CASE):
+        offered = name[: -len(CASE)]
+        return f"{offered}, sent with capital letters: offered, but taken only as {offered}"
+    return name
 
 
 def _where(surface: str) -> str:
@@ -259,7 +305,8 @@ def summary(report: dict[str, Any], base: str) -> str:
     )
     refused = []
     for field, counts in _groups(report.get("refused_values")):
-        refused += [f"  {FIELDS.get(field, field)}", *_lines(counts, "    ")]
+        shown = [(_value(name), n) for name, n in counts]
+        refused += [f"  {FIELDS.get(field, field)}", *_lines(shown, "    ")]
     lines += _section(
         "Format values refused, by field:",
         report,
@@ -274,7 +321,10 @@ def summary(report: dict[str, Any], base: str) -> str:
         for name, n in chosen
     ]
     lines += _section(
-        f"Export formats chosen by successful conversions ({total} in all):",
+        # Counted when a conversion finishes, before its payment settles (demand.py): a call
+        # whose settlement then failed counts too, so not "successful" or "paid".
+        f"Export formats asked for by conversions that ran ({total} in all, counted before "
+        "each payment settled):",
         report,
         "output_formats",
         exports or ["  nothing yet"],

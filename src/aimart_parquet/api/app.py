@@ -20,7 +20,8 @@ file itself still streams to the route.
 
 Those refusals are what agents asked for and could not get, so each one is counted in the
 owner's demand report (``demand.py``): the names refused, and a refused format value, never
-another value. The report is kept beside the artifacts and saved by the lifespan.
+another value. The report is kept in ``AIMART_DEMAND_STATE_DIR`` when the deployment names one
+(on Modal, the Volume), and saved by the lifespan.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ from aimart_parquet.api.schemas import (
     QueryBody,
     VerifyBody,
 )
-from aimart_parquet.artifacts import ArtifactStore, build_store, state_dir
+from aimart_parquet.artifacts import ArtifactStore, build_store
 from aimart_parquet.config import Settings, get_settings
 from aimart_parquet.demand import (
     SAVE_INTERVAL_S,
@@ -78,6 +79,7 @@ from aimart_parquet.demand import (
 )
 from aimart_parquet.engine.models import (
     OUTPUT_FORMAT_DESCRIPTION,
+    OUTPUT_FORMATS,
     ConvertOptions,
     ConvertResult,
     ExportFormat,
@@ -174,14 +176,13 @@ def _convert_options(options: str | None, *, demand: DemandSignals | None = None
     try:
         return ConvertOptions.model_validate_json(options) if options else ConvertOptions()
     except ValidationError as exc:
+        problems = exc.errors(include_url=False)  # listed once: pydantic lists every problem
         if demand is not None:
-            demand.invalid_fields(_UPLOAD_FORM, exc, ConvertOptions, prefix=("options",))
+            demand.invalid_fields(_UPLOAD_FORM, problems, ConvertOptions, prefix=("options",))
         # Without the input: a field's whole value used to come back in the hint (100 KB of an
         # encoding name), and it can be the caller's data.
-        problems = exc.errors(include_url=False, include_input=False)[:3]
-        raise InvalidRequest(
-            "options is not valid ConvertOptions JSON.", hint=str(problems)
-        ) from exc
+        shown = [{k: v for k, v in p.items() if k != "input"} for p in problems[:3]]
+        raise InvalidRequest("options is not valid ConvertOptions JSON.", hint=str(shown)) from exc
 
 
 def _output_format(
@@ -194,7 +195,7 @@ def _output_format(
         return export_format(value or None)
     except InvalidRequest:
         if demand is not None:
-            demand.refused_value(_UPLOAD_FORM, "output_format", value)
+            demand.refused_value(_UPLOAD_FORM, "output_format", value, OUTPUT_FORMATS)
         raise
 
 
@@ -402,8 +403,14 @@ def _body_check(
         try:
             body = model.model_validate(value, from_attributes=True)
         except ValidationError as exc:
-            service.demand.invalid_fields(f"rest:{request.method} {request.url.path}", exc, model)
-            return _invalid_body(cast("list[Mapping[str, Any]]", exc.errors(include_url=False)))
+            # Listed once, for the 400 and the report: pydantic builds every problem, inputs
+            # included, before one is read (a 13.9 MB body of 1,000,000 undeclared fields: 676
+            # ms, on the event loop; the report used to list them again, 590 ms more).
+            problems = cast("list[Mapping[str, Any]]", exc.errors(include_url=False))
+            service.demand.invalid_fields(
+                f"rest:{request.method} {request.url.path}", problems, model
+            )
+            return _invalid_body(problems)
         if isinstance(body, Prechecked):
             try:
                 body.precheck(service)
@@ -463,9 +470,10 @@ def create_app(
     signer = Signer.from_b64(
         settings.signing_key_mldsa.get_secret_value() if settings.signing_key_mldsa else None
     )
-    # Kept beside the artifacts (Modal's Volume), so a deploy no longer empties the report; in
-    # memory with the GCS store, whose local folder dies with the instance.
-    demand = DemandSignals(state_dir(store, "demand"))
+    # Kept on disk only where the deployment says the folder outlives the instance (Modal's
+    # Volume, from RUNTIME_ENV), so a deploy no longer empties the report. The store's type
+    # cannot tell: Cloud Run's local disk is the instance's memory, with a bucket or without.
+    demand = DemandSignals(settings.demand_state_dir)
     service = Service(settings, store, local_mode=False, signer=signer, demand=demand)
 
     def paid(key: str) -> dict[str, Any]:
