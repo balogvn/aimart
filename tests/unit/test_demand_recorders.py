@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
-SECRET = "Zoë Example 4242 synthetic"  # stands for a caller's data: must never be recorded
+CALLER_DATA = "Zoë Example 4242 synthetic"  # stands for a caller's data: must never be recorded
 ARTIFACT = "Zz" * 12
 SURFACE = "rest:POST /v1/convert"
 
@@ -86,7 +86,7 @@ def test_a_name_is_kept_only_when_it_looks_like_one(name: object, kept: str) -> 
         ("text/csv", OTHER),
         ("my table", OTHER),
         ("xml\n", OTHER),
-        (SECRET, OTHER),
+        (CALLER_DATA, OTHER),
         (5, OTHER),
         (None, OTHER),
     ],
@@ -138,12 +138,12 @@ def test_a_refused_body_counts_names_and_format_values_never_other_values(
         ConvertBody,
         {
             "url": "https://example.test/a.csv",
-            "sheet_name": SECRET,
+            "sheet_name": CALLER_DATA,
             "output_format": "XML",
             "options": {
-                "skip_rows": SECRET,
+                "skip_rows": CALLER_DATA,
                 "format": "SQLite",
-                "expected_schema": [{"name": "a", "type": "int64", "comment": SECRET}],
+                "expected_schema": [{"name": "a", "type": "int64", "comment": CALLER_DATA}],
             },
         },
     )
@@ -154,9 +154,9 @@ def test_a_refused_body_counts_names_and_format_values_never_other_values(
         SURFACE: {"options.expected_schema.comment": 1, "options.skip_rows": 1, "sheet_name": 1}
     }
     assert snap["refused_values"] == {"options.format": {"sqlite": 1}, "output_format": {"xml": 1}}
-    assert SECRET not in json.dumps(snap)
+    assert CALLER_DATA not in json.dumps(snap)
     lines = logged(caplog)
-    assert SECRET not in lines
+    assert CALLER_DATA not in lines
     kinds = [r.kind for r in caplog.records if r.getMessage() == "demand_signal"]  # type: ignore[attr-defined]
     assert sorted(kinds) == ["refused_value", "refused_value", "unknown_arguments"]
 
@@ -168,11 +168,11 @@ def test_a_value_that_is_no_format_name_is_counted_as_other(
     with caplog.at_level(logging.INFO, logger="aimart.demand"):
         demand.invalid_fields(
             "rest:POST /v1/preview",
-            refusal(PreviewBody, {"artifact_id": ARTIFACT, "format": SECRET}),
+            refusal(PreviewBody, {"artifact_id": ARTIFACT, "format": CALLER_DATA}),
             PreviewBody,
         )
     assert demand.snapshot()["refused_values"] == {"format": {OTHER: 1}}
-    assert SECRET not in logged(caplog)
+    assert CALLER_DATA not in logged(caplog)
 
 
 def test_a_refusal_is_listed_once_and_never_when_it_is_huge(
@@ -315,7 +315,7 @@ def test_a_surface_that_does_not_look_like_one_is_counted_as_other() -> None:
 
 class _BrokenLock:
     def __enter__(self) -> None:
-        raise RuntimeError(SECRET)
+        raise RuntimeError(CALLER_DATA)
 
     def __exit__(self, *_: object) -> None:  # pragma: no cover - never entered
         return None
@@ -327,12 +327,12 @@ def test_a_recorder_that_fails_never_raises_and_logs_no_values(
     demand = DemandSignals()
     demand._lock = _BrokenLock()  # type: ignore[assignment]
     with caplog.at_level(logging.INFO, logger="aimart.demand"):
-        demand.unsupported_format(f"{SECRET}.pptx")
-        demand.unknown_arguments(SURFACE, [SECRET, "sheet_name"])
+        demand.unsupported_format(f"{CALLER_DATA}.pptx")
+        demand.unknown_arguments(SURFACE, [CALLER_DATA, "sheet_name"])
         demand.refused_value(SURFACE, "output_format", "xml")
         demand.output_format("csv")
         demand.invalid_fields(
-            SURFACE, refusal(ConvertBody, {"url": "u", "sheet_name": SECRET}), ConvertBody
+            SURFACE, refusal(ConvertBody, {"url": "u", "sheet_name": CALLER_DATA}), ConvertBody
         )
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert [r.kind for r in warnings] == [  # type: ignore[attr-defined]
@@ -344,12 +344,12 @@ def test_a_recorder_that_fails_never_raises_and_logs_no_values(
     ]
     assert {r.error for r in warnings} == {"RuntimeError"}  # type: ignore[attr-defined]
     assert {r.getMessage() for r in warnings} == {"demand signal not recorded"}
-    assert SECRET not in logged(caplog)
+    assert CALLER_DATA not in logged(caplog)
 
 
 def test_a_recorder_survives_a_failing_log_handler(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken(*_: object, **__: object) -> None:
-        raise RuntimeError(SECRET)
+        raise RuntimeError(CALLER_DATA)
 
     monkeypatch.setattr(demand_module.log, "info", broken)
     monkeypatch.setattr(demand_module.log, "warning", broken)

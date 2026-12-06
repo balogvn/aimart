@@ -190,6 +190,10 @@ def format_value(value: object, offered: Collection[str] = ()) -> str:
     if isinstance(value, str) and len(value) <= 20:  # never lowercase a megabyte of text
         lowered = value.lower()
         if _VALUE.fullmatch(lowered):
+            # _VALUE admits no line break, so this changes nothing; it says so to CodeQL, whose
+            # py/log-injection takes only a replace of line breaks for a sanitizer and flagged
+            # both log lines this value reaches (PR #69).
+            lowered = lowered.replace("\n", "")
             return lowered + CASE if lowered != value and lowered in offered else lowered
     return OTHER
 
