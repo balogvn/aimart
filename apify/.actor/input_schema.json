@@ -1,6 +1,6 @@
 {
     "title": "Files to convert, conversion options and an optional SQL query",
-    "description": "Give each file as a public link (urls) or as base64 bytes (files). Each file is converted to typed Parquet; one dataset item per file reports its Parquet link, schema and any error. Charged per file converted and per query run; failures are never charged.",
+    "description": "Give each file as a public link (urls) or as base64 bytes (files). Each file is converted to typed Parquet, and with outputFormat also to CSV, JSON, NDJSON, Excel or Markdown at the same price; one dataset item per file reports its Parquet link, its export, schema and any error. Charged per file converted and per query run; failures are never charged.",
     "type": "object",
     "schemaVersion": 1,
     "additionalProperties": false,
@@ -52,6 +52,23 @@
             "editor": "json",
             "default": {},
             "example": {"sort_by": ["order_date"]}
+        },
+        "outputFormat": {
+            "title": "Also return the table as",
+            "type": "string",
+            "description": "Optional, applied to every file: besides its Parquet, the same cleaned table in this format, at the same price (one file-converted event per file, nothing more). csv, json (one array of row objects), ndjson or jsonl (one object per line) and xlsx (one Excel sheet; every text cell is stored as text, never as a formula) are files in the run's key-value store, linked from the item's export.url; markdown puts the first rows (up to 500 rows and 64 KiB, cells cut at 2,000 characters) in export.text and stores nothing. export.notes says what the format writes differently from the Parquet. If the export cannot be written (an xlsx over 500,000 cells, or an export over 64 MB), that file fails and is not charged. The SQL query always runs over the Parquet.",
+            "editor": "select",
+            "enum": ["parquet", "csv", "json", "ndjson", "jsonl", "xlsx", "markdown"],
+            "enumTitles": [
+                "Parquet only",
+                "CSV file (.csv)",
+                "JSON file: one array of rows (.json)",
+                "NDJSON file: one row per line (.ndjson)",
+                "JSON Lines file: one row per line (.jsonl)",
+                "Excel workbook (.xlsx)",
+                "Markdown table, inline in the result"
+            ],
+            "default": "parquet"
         },
         "sql": {
             "title": "SQL query (optional)",

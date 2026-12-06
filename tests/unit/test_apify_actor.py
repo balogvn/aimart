@@ -11,24 +11,30 @@ from __future__ import annotations
 
 import ast
 import base64
+import dataclasses
+import hashlib
 import importlib
 import io
 import json
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import anyio
 import jsonschema
+import openpyxl
 import pyarrow.parquet as pq
 import pytest
 
 from aimart_parquet import service as service_module
 from aimart_parquet.config import Settings
-from aimart_parquet.engine.models import ConvertOptions, InputFormat
-from aimart_parquet.errors import InvalidRequest
+from aimart_parquet.engine.export import MEDIA_TYPES, export_hint
+from aimart_parquet.engine.models import EXPORT_FORMATS, OUTPUT_FORMATS, ConvertOptions, InputFormat
+from aimart_parquet.errors import InputTooLarge, InvalidRequest
+from aimart_parquet.service import SourceRef
 from aimart_parquet.sources import Fetched
 
 if TYPE_CHECKING:
@@ -55,29 +61,43 @@ class StubPlatform:
 
     Its storages (records, dataset items) and charges outlive a run, as the platform's do when
     it restarts a run (a migration or a resurrection): call ``core.run`` again on the same stub.
-    ``kill_after`` names steps (``charge:<event>``, ``push``, ``remember:<state>``) after which
-    the process dies, once each, the step itself done.
+    ``kill_after`` names steps (``charge:<event>``, ``push``, ``remember:<state>``,
+    ``save:<prefix>`` and ``discard:<prefix>``, the prefix being ``parquet`` or ``export``) after
+    which the process dies, once each, the step itself done. ``fail`` names ``remember:<state>``
+    and ``discard:<prefix>`` steps that raise an API error instead of being done, once per
+    entry. ``calls`` lists the saves, discards, charges and pushes in order.
     """
 
     budget: int | None = None  # events the run's maximum charge still covers; None: unlimited
     charge_answers: list[bool | Exception | None] = field(default_factory=list)
     charges: list[tuple[str, str]] = field(default_factory=list)
     saved: dict[str, bytes] = field(default_factory=dict)
+    content_types: dict[str, str] = field(default_factory=dict)
+    saves: list[str] = field(default_factory=list)
     discarded: list[str] = field(default_factory=list)
     items: list[dict[str, Any]] = field(default_factory=list)
     asked: list[str] = field(default_factory=list)
     records: dict[str, Any] = field(default_factory=dict)
     kill_after: set[str] = field(default_factory=set)
+    fail: list[str] = field(default_factory=list)
+    calls: list[str] = field(default_factory=list)
 
     def _step(self, name: str) -> None:
         if name in self.kill_after:
             self.kill_after.discard(name)
             raise Killed(name)
 
+    def _api(self, name: str) -> None:
+        if name in self.fail:
+            self.fail.remove(name)
+            msg = f"API error at {name}"
+            raise OSError(msg)
+
     async def recall(self, key: str) -> Any:
         return json.loads(json.dumps(self.records[key])) if key in self.records else None
 
     async def remember(self, key: str, value: dict[str, Any]) -> None:
+        self._api(f"remember:{value['state']}")
         self.records[key] = json.loads(json.dumps(value))
         self._step(f"remember:{value['state']}")
 
@@ -89,6 +109,7 @@ class StubPlatform:
         return self.budget is None or self.budget >= 1
 
     async def charge(self, event: str, *, key: str) -> bool | None:
+        self.calls.append(f"charge:{event}")
         answer = self.charge_answers.pop(0) if self.charge_answers else True
         if isinstance(answer, Exception):
             raise answer
@@ -99,16 +120,28 @@ class StubPlatform:
         self._step(f"charge:{event}")
         return answer
 
-    async def save(self, key: str, path: Path) -> str:
+    async def save(self, key: str, path: Path, *, content_type: str) -> str:
         self.saved[key] = await anyio.Path(path).read_bytes()
+        self.content_types[key] = content_type
+        self.saves.append(key)
+        self.calls.append(f"save:{key}")
+        self._step(f"save:{key.split('-', 1)[0]}")
         return f"https://api.apify.test/v2/key-value-stores/s/records/{key}?signature=x"
 
     async def discard(self, key: str) -> None:
+        self._api(f"discard:{key.split('-', 1)[0]}")
         self.discarded.append(key)
+        self.calls.append(f"discard:{key}")
         self.saved.pop(key, None)
+        self.content_types.pop(key, None)
+        self._step(f"discard:{key.split('-', 1)[0]}")
+
+    async def exists(self, key: str) -> bool:
+        return key in self.saved
 
     async def push(self, item: dict[str, Any]) -> None:
         # What the platform stores: JSON. A value JSON cannot hold must fail here, as it would.
+        self.calls.append("push")
         self.items.append(json.loads(json.dumps(item)))
         self._step("push")
 
@@ -294,7 +327,7 @@ async def test_an_unexpected_exception_is_a_typed_unpaid_failure(
 
 async def test_a_storage_failure_charges_nothing(service: Service) -> None:
     class BrokenStore(StubPlatform):
-        async def save(self, key: str, path: Path) -> str:
+        async def save(self, key: str, path: Path, *, content_type: str) -> str:
             msg = "key-value store unavailable"
             raise OSError(msg)
 
@@ -569,6 +602,8 @@ async def test_a_restarted_run_charges_nothing_twice_and_reports_each_input_once
 @pytest.mark.parametrize(
     "step",
     [
+        "remember:storing",
+        "save:parquet",
         "charge:query-run",
         "remember:ready",
         "push",
@@ -587,6 +622,7 @@ async def test_a_run_killed_mid_input_resumes_without_a_second_charge_or_item(
     assert [i["charged"] for i in platform.items] == [["file-converted", "query-run"]] * 2
     assert all("query" in i for i in platform.items)
     assert summary.charged == {"file-converted": 2, "query-run": 2}
+    assert set(platform.saved) == {i["parquetKey"] for i in platform.items}
 
 
 async def test_a_run_killed_while_its_conversion_was_charged_delivers_that_file(
@@ -628,14 +664,401 @@ async def test_progress_from_another_input_is_ignored(service: Service) -> None:
     assert platform.items[2]["query"]["columns"] == ["n"]
 
 
-async def test_progress_records_stay_out_of_the_parquet_collection(service: Service) -> None:
+async def test_progress_records_stay_out_of_the_file_collections(service: Service) -> None:
+    """The platform checks a collection's records against its content types: a JSON progress
+    record under a collection's prefix would be refused, and the run would stop."""
     platform = StubPlatform()
-    await core.run(two_files(), service, platform)
-    prefix = load("key_value_store_schema.json")["collections"]["parquet"]["keyPrefix"]
+    await core.run(two_files() | {"outputFormat": "csv"}, service, platform)
+    collections = load("key_value_store_schema.json")["collections"].values()
+    prefixes = [collection["keyPrefix"] for collection in collections]
     assert platform.records
-    assert not any(key.startswith(prefix) for key in platform.records)
+    assert not any(key.startswith(tuple(prefixes)) for key in platform.records)
+    assert all(key.startswith(tuple(prefixes)) for key in platform.saved)
     # Once reported, an input's record is small: the dataset holds the item.
     assert all(len(json.dumps(r)) < 500 for r in platform.records.values())
+
+
+# ------------------------------------------------------------------ the table in other formats
+# Release 0.3.0 (2026-12-01) added convert's output_format: the cleaned table also as csv, json,
+# ndjson, jsonl, xlsx or markdown, at the convert's price. The Actor offers it as outputFormat,
+# with the hosted service's money rule: one file-converted event for the Parquet and its export,
+# made after both are stored; an export that fails fails the input, unpaid, with nothing kept.
+
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+HEADER = ("order_id", "order_date", "region", "units", "unit_price")
+
+
+async def test_an_xlsx_export_is_stored_beside_the_parquet_and_charged_once(
+    service: Service, fetched: Net
+) -> None:
+    platform = StubPlatform()
+    summary = await core.run({"urls": [SAMPLE_URL], "outputFormat": "xlsx"}, service, platform)
+
+    [item] = platform.items
+    export = item["export"]
+    key = "export-001-sales.xlsx"
+    assert export["format"] == "xlsx"
+    assert export["fileName"] == "sales.xlsx"
+    assert export["key"] == key
+    assert export["url"].endswith(f"{key}?signature=x")
+    assert export["rows"] == 6
+    assert export["notes"] == []
+    # Its own record, as an Excel workbook (the hosted service's type), beside the Parquet.
+    assert export["mediaType"] == XLSX
+    assert platform.content_types == {
+        "parquet-001-sales.parquet": "application/vnd.apache.parquet",
+        key: XLSX,
+    }
+    data = platform.saved[key]
+    assert export["sizeBytes"] == len(data)
+    assert export["sha256"] == hashlib.sha256(data).hexdigest()
+    book = openpyxl.load_workbook(io.BytesIO(data), read_only=True)
+    rows = list(book["data"].iter_rows(values_only=True))
+    book.close()
+    assert rows[0] == HEADER
+    assert len(rows) == 1 + 6
+    assert rows[1][2] == "North"
+    # One event for both files, made after both were stored, under the Parquet's key as before.
+    assert platform.charges == [("file-converted", "parquet-001-sales.parquet-convert")]
+    assert platform.calls == [
+        "save:parquet-001-sales.parquet",
+        f"save:{key}",
+        "charge:file-converted",
+        "push",
+    ]
+    assert item["charged"] == ["file-converted"]
+    assert summary.charged == {"file-converted": 1, "query-run": 0}
+    # The service's own copies of both files are gone: the run's key-value store holds them.
+    assert list(service.settings.artifact_dir.glob("*/*")) == []
+
+
+@pytest.mark.parametrize("fmt", ["csv", "json", "ndjson", "jsonl"])
+async def test_every_file_export_is_stored_as_the_hosted_service_serves_it(
+    service: Service, fetched: Net, fmt: str
+) -> None:
+    platform = StubPlatform()
+    await core.run({"urls": [SAMPLE_URL], "outputFormat": fmt}, service, platform)
+    [item] = platform.items
+    key = f"export-001-sales.{fmt}"
+    assert item["export"]["key"] == key
+    assert platform.content_types[key] == MEDIA_TYPES[fmt] == item["export"]["mediaType"]
+    text = platform.saved[key].decode()
+    lines = text.splitlines()
+    if fmt == "csv":
+        assert lines[0] == ",".join(HEADER)
+        assert len(lines) == 7
+    elif fmt == "json":
+        assert [list(row) for row in json.loads(text)] == [list(HEADER)] * 6
+    else:
+        assert [list(json.loads(line)) for line in lines] == [list(HEADER)] * 6
+    assert platform.events == ["file-converted"]
+
+
+async def test_a_markdown_export_is_inline_and_nothing_more_is_stored(
+    service: Service, fetched: Net
+) -> None:
+    platform = StubPlatform()
+    await core.run({"urls": [SAMPLE_URL], "outputFormat": "markdown"}, service, platform)
+    [item] = platform.items
+    export = item["export"]
+    lines = export["text"].splitlines()
+    assert lines[0] == "| " + " | ".join(HEADER) + " |"
+    assert len(lines) == 2 + 6
+    assert export["format"] == "markdown"
+    assert export["rows"] == 6
+    assert export["truncated"] is False
+    assert not {"url", "key", "fileName"} & set(export)
+    assert set(platform.saved) == {"parquet-001-sales.parquet"}
+    assert platform.events == ["file-converted"]
+
+
+async def test_a_markdown_export_cut_to_fit_says_so(service: Service) -> None:
+    rows = "\n".join(f"{i},{i * 1.5}" for i in range(600))
+    raw = {
+        "files": [{"fileName": "long.csv", "contentBase64": b64(f"id,amount\n{rows}\n".encode())}],
+        "outputFormat": "markdown",
+    }
+    platform = StubPlatform()
+    await core.run(raw, service, platform)
+    [item] = platform.items
+    export = item["export"]
+    assert item["rows"] == 600
+    assert export["rows"] == service.settings.max_preview_rows == 500
+    assert export["truncated"] is True
+    assert "first 500 of 600 rows" in export["notes"][0]
+    assert platform.events == ["file-converted"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"outputFormat": "parquet"}, {"outputFormat": None}])
+async def test_without_an_export_the_run_is_what_it_was_before(
+    service: Service, fetched: Net, extra: dict[str, Any]
+) -> None:
+    """outputFormat is optional and 'parquet' by default: such a run stores, reports and charges
+    exactly what it did on 0.1.2, field for field."""
+    platform = StubPlatform()
+    await core.run({"urls": [SAMPLE_URL]} | extra, service, platform)
+    [item] = platform.items
+    assert list(item) == [
+        "index",
+        "input",
+        "status",
+        "fileName",
+        "parquetKey",
+        "parquetUrl",
+        "sizeBytes",
+        "sha256",
+        "sourceFormat",
+        "rows",
+        "columns",
+        "warnings",
+        "report",
+        "charged",
+    ]
+    assert platform.content_types == {"parquet-001-sales.parquet": "application/vnd.apache.parquet"}
+    assert platform.charges == [("file-converted", "parquet-001-sales.parquet-convert")]
+
+
+@pytest.mark.parametrize("cap", ["xlsx cells", "export bytes"])
+async def test_an_export_that_cannot_be_written_fails_the_input_unpaid_and_stores_nothing(
+    service: Service, fetched: Net, monkeypatch: pytest.MonkeyPatch, cap: str
+) -> None:
+    """As the hosted service refuses such a call: the service's 413 with its code, message and
+    hint, no charge, and neither the Parquet nor a part of the export kept anywhere."""
+    if cap == "xlsx cells":
+        fmt = "xlsx"
+        monkeypatch.setattr(service.settings, "max_export_xlsx_cells", 6 * 5 - 1)
+    else:
+        fmt = "csv"
+        monkeypatch.setattr(
+            service, "limits", dataclasses.replace(service.limits, max_export_bytes=100)
+        )
+    platform = StubPlatform()
+    summary = await core.run({"urls": [SAMPLE_URL], "outputFormat": fmt}, service, platform)
+
+    [item] = platform.items
+    assert item["status"] == "failed"
+    assert item["charged"] == []
+    with pytest.raises(InputTooLarge) as hosted:
+        await service.convert(
+            SourceRef(content_base64=b64(SAMPLE.read_bytes())), ConvertOptions(), output_format=fmt
+        )
+    assert item["error"]["code"] == hosted.value.code == "input_too_large"
+    assert item["error"]["message"] == hosted.value.message
+    assert item["error"]["hint"] == hosted.value.hint == export_hint(fmt)
+    assert platform.charges == []
+    assert platform.saves == []
+    assert platform.saved == {}
+    assert summary.message == "Converted 0 file(s); 1 failed (not charged)."
+    assert list(service.settings.artifact_dir.glob("*/*")) == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "code"),
+    [
+        (False, "skipped", "charge_limit_reached"),
+        (RuntimeError("API down"), "failed", "charge_failed"),
+    ],
+)
+async def test_a_charge_that_does_not_go_through_withdraws_the_parquet_and_its_export(
+    service: Service, fetched: Net, answer: bool | Exception, status: str, code: str
+) -> None:
+    platform = StubPlatform(charge_answers=[answer])
+    await core.run({"urls": [SAMPLE_URL], "outputFormat": "csv"}, service, platform)
+    [item] = platform.items
+    assert item["status"] == status
+    assert item["error"]["code"] == code
+    assert "export" not in item
+    assert "parquetUrl" not in item
+    assert sorted(platform.discarded) == ["export-001-sales.csv", "parquet-001-sales.parquet"]
+    assert platform.saved == {}
+    assert platform.charges == []
+    # Withdrawn before the item is pushed: no link in the dataset outlives its file.
+    assert platform.calls.index("push") > max(
+        platform.calls.index(f"discard:{key}") for key in platform.discarded
+    )
+
+
+async def test_an_export_the_key_value_store_refuses_withdraws_both_files_unpaid(
+    service: Service, fetched: Net
+) -> None:
+    class RefusesExports(StubPlatform):
+        async def save(self, key: str, path: Path, *, content_type: str) -> str:
+            if key.startswith(core.EXPORT_PREFIX):
+                msg = "content type not allowed in this collection"
+                raise OSError(msg)
+            return await super().save(key, path, content_type=content_type)
+
+    platform = RefusesExports()
+    await core.run({"urls": [SAMPLE_URL], "outputFormat": "xlsx"}, service, platform)
+    [item] = platform.items
+    assert item["status"] == "failed"
+    assert item["error"]["code"] == "internal_error"
+    assert sorted(platform.discarded) == ["export-001-sales.xlsx", "parquet-001-sales.parquet"]
+    assert platform.saved == {}
+    assert platform.charges == []
+
+
+def one_file(fmt: str) -> dict[str, Any]:
+    return {
+        "files": [{"fileName": "a.csv", "contentBase64": b64(SAMPLE.read_bytes())}],
+        "outputFormat": fmt,
+    }
+
+
+@pytest.mark.parametrize(
+    "step", ["charge:file-converted", "remember:ready", "push", "remember:pushed"]
+)
+async def test_a_run_restarted_after_the_charge_neither_charges_nor_stores_again(
+    service: Service, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """The charge went through, then the process died: the next attempt delivers the stored
+    Parquet and export as they are, without converting, storing or charging anything again."""
+    platform = StubPlatform(kill_after={step})
+    with pytest.raises(Killed):
+        await core.run(one_file("xlsx"), service, platform)
+
+    async def must_not_convert(*_: Any, **__: Any) -> Any:
+        raise AssertionError
+
+    monkeypatch.setattr(service, "convert", must_not_convert)
+    await core.run(one_file("xlsx"), service, platform)
+    [item] = platform.items
+    assert item["status"] == "converted"
+    assert item["charged"] == ["file-converted"]
+    assert platform.charges == [("file-converted", "parquet-001-a.parquet-convert")]
+    assert platform.saves == ["parquet-001-a.parquet", "export-001-a.xlsx"]
+    assert set(platform.saved) == {item["parquetKey"], item["export"]["key"]}
+
+
+@pytest.mark.parametrize("step", ["save:parquet", "save:export", "remember:storing"])
+async def test_files_stored_before_a_restart_and_never_charged_leave_no_record_behind(
+    service: Service, step: str
+) -> None:
+    """The process died after storing the Parquet or its export, before the charge: nobody paid
+    for them and no item names them. A restart that can no longer convert the input (here the
+    run's maximum charge is spent) deletes them; one that can, stores and charges them once."""
+    platform = StubPlatform(kill_after={step})
+    with pytest.raises(Killed):
+        await core.run(one_file("xlsx"), service, platform)
+    platform.budget = 0
+    await core.run(one_file("xlsx"), service, platform)
+    [item] = platform.items
+    assert item["status"] == "skipped"
+    assert platform.saved == {}
+    assert platform.charges == []
+
+    again = StubPlatform(kill_after={step})
+    with pytest.raises(Killed):
+        await core.run(one_file("xlsx"), service, again)
+    await core.run(one_file("xlsx"), service, again)
+    [item] = again.items
+    assert again.charges == [("file-converted", "parquet-001-a.parquet-convert")]
+    assert set(again.saved) == {"parquet-001-a.parquet", "export-001-a.xlsx"}
+
+
+async def test_a_refused_charge_recorded_before_a_restart_is_reported_and_its_files_go(
+    service: Service,
+) -> None:
+    """The charge was refused and the process died while the files were being deleted (the
+    Parquet gone, the export not yet). The refusal was recorded first, so the restart deletes
+    the export too and reports the input skipped; before, it delivered the item as charged."""
+    platform = StubPlatform(charge_answers=[False], kill_after={"discard:parquet"})
+    with pytest.raises(Killed):
+        await core.run(one_file("csv"), service, platform)
+    await core.run(one_file("csv"), service, platform)
+    [item] = platform.items
+    assert item["status"] == "skipped"
+    assert item["error"]["code"] == "charge_limit_reached"
+    assert platform.saved == {}
+    assert platform.charges == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "fail"),
+    [
+        (False, ["remember:ready"]),
+        # The Parquet's delete failed too: its record outlives the export's.
+        (RuntimeError("API down"), ["remember:ready", "discard:parquet"]),
+    ],
+)
+async def test_a_charge_that_did_not_go_through_is_not_resurrected_as_made(
+    service: Service, answer: bool | Exception, fail: list[str]
+) -> None:
+    """The charge was refused or failed, and writing that down ('ready') failed: the run deleted
+    the files and failed, its progress record still the draft written before the charge. A
+    resurrected run delivered that draft: converted and charged, both links dead, nothing
+    charged. A file the draft names is gone, so the restart reports the failure instead."""
+    platform = StubPlatform(charge_answers=[answer], fail=fail)
+    with pytest.raises(OSError, match="remember:ready"):
+        await core.run(one_file("csv"), service, platform)
+    await core.run(one_file("csv"), service, platform)
+    [item] = platform.items
+    assert item["status"] == "failed"
+    assert item["error"]["code"] == "charge_failed"
+    assert item["charged"] == []
+    assert "parquetUrl" not in item
+    assert platform.saved == {}
+    assert platform.charges == []
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+async def test_an_unpaid_file_whose_delete_failed_is_deleted_again(
+    service: Service, failures: int
+) -> None:
+    """The charge was refused and the export's delete failed. The 'pushed' record kept no list
+    of it, so it stayed in the store, listed in the run's Output tab, through a restart too.
+    Now the run tries again once every input is done, and a restart tries again after that."""
+    platform = StubPlatform(charge_answers=[False], fail=["discard:export"] * failures)
+    await core.run(one_file("csv"), service, platform)
+    if failures == 2:  # the second try failed as well: the restart deletes it
+        assert list(platform.saved) == ["export-001-a.csv"]
+        await core.run(one_file("csv"), service, platform)
+    assert platform.saved == {}
+    [item] = platform.items
+    assert item["status"] == "skipped"
+    assert platform.charges == []
+
+
+@pytest.mark.parametrize("value", ["docx", "XLSX", "", 5, ["csv"], {"format": "csv"}])
+async def test_an_invalid_output_format_fails_every_input_unfetched_and_unpaid(
+    service: Service, fetched: Net, value: Any
+) -> None:
+    """The input schema's select offers only the service's values, but the API and `apify run`
+    pass anything: a value the service would refuse after the conversion is refused first."""
+    platform = StubPlatform()
+    await core.run({"urls": [SAMPLE_URL, SAMPLE_URL], "outputFormat": value}, service, platform)
+    assert [i["status"] for i in platform.items] == ["failed", "failed"]
+    for item in platform.items:
+        assert item["error"]["code"] == "invalid_request"
+        assert item["error"]["message"].startswith("outputFormat ")
+        assert ", ".join(OUTPUT_FORMATS) in item["error"]["message"]
+        assert "not charged" in item["error"]["hint"]
+    assert fetched.asked == []
+    assert platform.charges == []
+    assert platform.saved == {}
+
+
+async def test_time_spent_on_a_failed_export_counts_toward_the_failure_budget(
+    service: Service, fetched: Net, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The export runs after the conversion, in what the conversion left of its 120 s: an input
+    whose export fails late costs the owner that time, which the failure budget must see."""
+
+    def slow_refusal(*_: Any, **__: Any) -> Any:
+        time.sleep(1.0)  # far longer than converting the sample takes in-process
+        raise InputTooLarge("The csv export is too large.", hint="h")
+
+    monkeypatch.setattr(service_module, "export_table", slow_refusal)
+    monkeypatch.setattr(core, "FAILURE_BUDGET_S", 0.5)
+    platform = StubPlatform()
+    await core.run({"urls": [SAMPLE_URL] * 2, "outputFormat": "csv"}, service, platform)
+    first, second = platform.items
+    assert first["status"] == "failed"
+    assert first["error"]["hint"] == export_hint("csv")
+    assert second["status"] == "skipped"
+    assert second["error"]["code"] == core.FAILURE_BUDGET_CODE
+    assert platform.charges == []
+    assert platform.records["progress-001"]["seconds"] >= 1.0
 
 
 # ------------------------------------------------------------------ the owner's compute
@@ -759,6 +1182,13 @@ def test_record_keys_stay_in_the_key_value_store_alphabet() -> None:
     assert key.startswith("parquet-007-")
     assert core.record_key(1, ".parquet") == "parquet-001-data.parquet"
     assert len(core.record_key(999, "x" * 500 + ".parquet")) <= 256
+    for fmt in core.EXPORT_CONTENT_TYPES:
+        key = core.export_key(7, f"données été (2026) / ünï.{fmt}", fmt)
+        assert re.fullmatch(r"[a-zA-Z0-9!\-_.'()]{1,256}", key)
+        assert key.startswith("export-007-")
+        assert key.endswith(f".{fmt}")
+        assert len(core.export_key(999, "x" * 500 + f".{fmt}", fmt)) <= 256
+    assert core.export_key(1, "sales.xlsx", "xlsx") == "export-001-sales.xlsx"
 
 
 # ------------------------------------------------------------------ the files Apify reads
@@ -798,11 +1228,39 @@ async def test_every_dataset_item_shape_matches_the_dataset_schema(
         "sql": "SELECT * FROM data",
     }
     await core.run(raw, service, platform)
-    assert {i["status"] for i in platform.items} == {"converted", "failed", "skipped"}
-    for item in platform.items:
+    items = platform.items
+    for fmt in ("xlsx", "markdown", "nope"):
+        exporting = StubPlatform()
+        await core.run({"urls": [SAMPLE_URL], "outputFormat": fmt}, service, exporting)
+        items += exporting.items
+    assert {i["status"] for i in items} == {"converted", "failed", "skipped"}
+    assert {i["export"]["format"] for i in items if "export" in i} == {"xlsx", "markdown"}
+    described = schema["properties"]["export"]["properties"]
+    for item in items:
         jsonschema.Draft7Validator(schema).validate(item)
         unknown = set(item) - set(schema["properties"])
         assert not unknown, f"fields the dataset schema does not describe: {unknown}"
+        unknown = set(item.get("export", {})) - set(described)
+        assert not unknown, f"export fields the dataset schema does not describe: {unknown}"
+
+
+def test_dataset_views_show_fields_the_items_have() -> None:
+    """A view's field the items do not have shows as 'undefined' in every row of the Output
+    tab. A flattened object's fields are named '<object>.<field>' (docs.apify.com/storage/
+    dataset-schema, "Flatten nested objects")."""
+    schema = load("dataset_schema.json")
+    properties = schema["fields"]["properties"]
+    for name, view in schema["views"].items():
+        flattened = view["transformation"].get("flatten", [])
+        assert all(properties[parent]["type"] == "object" for parent in flattened), name
+        for shown in view["transformation"]["fields"]:
+            parent, _, child = shown.partition(".")
+            if child:
+                assert parent in flattened, (name, shown)
+                assert child in properties[parent]["properties"], (name, shown)
+            else:
+                assert shown in properties, (name, shown)
+        assert set(view["display"]["properties"]) == set(view["transformation"]["fields"]), name
 
 
 def test_the_input_schema_is_what_the_code_reads() -> None:
@@ -825,15 +1283,37 @@ def test_the_input_schema_is_what_the_code_reads() -> None:
     urls_text = schema["properties"]["urls"]["description"] + options_text
     for fmt in InputFormat:
         assert fmt.value in urls_text, fmt
+    # outputFormat: the service's values, in its order, Parquet only by default, a title each.
+    output_format = schema["properties"]["outputFormat"]
+    assert output_format["editor"] == "select"
+    assert output_format["enum"] == list(OUTPUT_FORMATS)
+    assert output_format["default"] == "parquet"
+    assert len(output_format["enumTitles"]) == len(output_format["enum"])
+    assert "same price" in output_format["description"]
+    assert "never as a formula" in output_format["description"]
 
 
 def test_output_and_key_value_store_schemas_name_the_keys_the_code_writes() -> None:
-    kvs = load("key_value_store_schema.json")["collections"]["parquet"]
+    collections = load("key_value_store_schema.json")["collections"]
+    kvs = collections["parquet"]
     assert core.record_key(1, "x.parquet").startswith(kvs["keyPrefix"])
+    assert kvs["keyPrefix"] == core.PARQUET_PREFIX
     assert kvs["contentTypes"] == [core.PARQUET_CONTENT_TYPE]
+    exports = collections["exports"]
+    assert exports["keyPrefix"] == core.EXPORT_PREFIX
+    assert core.export_key(1, "x.csv", "csv").startswith(exports["keyPrefix"])
+    # Apify refuses a record whose type the collection does not list (docs.apify.com/storage/
+    # key-value-store-schema, "Validate record content"), and does not say whether it compares
+    # a parameter such as '; charset=utf-8': each type the code writes is listed as written and
+    # without its parameters, and nothing else is.
+    written = set(core.EXPORT_CONTENT_TYPES.values())
+    assert set(core.EXPORT_CONTENT_TYPES) == set(EXPORT_FORMATS) - {"markdown"}
+    assert written == {MEDIA_TYPES[fmt] for fmt in core.EXPORT_CONTENT_TYPES}
+    assert set(exports["contentTypes"]) == written | {t.split(";")[0] for t in written}
     output = load("output_schema.json")["properties"]
     assert output["results"]["template"] == "{{links.apiDefaultDatasetUrl}}/items"
     assert "collection=parquet" in output["parquetFiles"]["template"]
+    assert output["exportFiles"]["template"].endswith("/keys?collection=exports")
 
 
 def test_the_core_does_not_import_the_apify_sdk() -> None:
@@ -864,15 +1344,45 @@ def test_the_image_installs_pinned_hashed_packages() -> None:
     dockerfile = (ACTOR / "Dockerfile").read_text()
     assert "--require-hashes" in dockerfile
     assert re.search(r"^FROM apify/actor-python:3\.13@sha256:[0-9a-f]{64}$", dockerfile, re.M)
-    text = (ACTOR / "requirements.txt").read_text()
-    pins = dict(re.findall(r"^([a-z0-9._-]+)==(\S+) \\$", text, re.M))
-    assert pins["aimart-parquet"] == "0.1.2"
-    assert pins["apify"] == "4.2.0"
+    pins = pinned()
+    # 0.1.2 until 2026-12-02; 0.3.0 adds convert's output_format, which outputFormat offers.
+    assert pins["aimart-parquet"] == "0.3.0"
+    # The newest Apify SDK published at least 14 days before 0.3.0 (2026-12-01): 4.2.1 of
+    # 2026-11-05 (4.3.0 came out on 2026-11-18). It was 4.2.0 with 0.1.2.
+    assert pins["apify"] == "4.2.1"
     # AGENTS.md: re-check the multi-member gzip loss before moving DuckDB past 1.5.6.
     assert pins["duckdb"] == "1.5.6"
+    # The xlsx export's writer, at 0.3.0's uv.lock: without it every xlsx export is a 500.
+    assert pins["openpyxl"] == "3.1.5"
+    assert pins["et-xmlfile"] == "2.0.0"
+    text = (ACTOR / "requirements.txt").read_text()
     requirements = [line for line in text.splitlines() if re.match(r"^[a-z0-9]", line)]
     assert len(requirements) == len(pins)  # every requirement is an exact pin with hashes
     assert text.count("--hash=sha256:") >= len(pins)
+
+
+def pinned() -> dict[str, str]:
+    text = (ACTOR / "requirements.txt").read_text()
+    return dict(re.findall(r"^([a-z0-9._-]+)==(\S+) \\$", text, re.M))
+
+
+def test_the_guide_and_the_image_state_the_pinned_versions() -> None:
+    """The owner checks the build log against the guide's line, and the next update starts from
+    the guide's command: both, and the comments beside the pins, name what is pinned."""
+    pins = pinned()
+    aimart, apify = pins["aimart-parquet"], pins["apify"]
+    guide = (ROOT / "docs" / "apify.md").read_text()
+    assert f"`aimart-parquet {aimart} apify {apify}`" in guide  # the build log's last line
+    assert f"printf 'aimart-parquet=={aimart}\\napify=={apify}\\n'" in guide
+    assert f"package `aimart-parquet` {aimart} from PyPI" in guide
+    dockerfile = (ACTOR / "Dockerfile").read_text()
+    assert f"(aimart-parquet {aimart} from PyPI, the apify SDK {apify})" in dockerfile
+    assert "print('aimart-parquet', m.version('aimart-parquet'), 'apify'" in dockerfile
+    text = (ACTOR / "requirements.txt").read_text()
+    header = re.split(r"^[a-z0-9]", text, maxsplit=1, flags=re.M)[0]
+    assert f"aimart-parquet {aimart} (published" in header
+    assert f"apify {apify}" in " ".join(header.split())
+    assert f"(apify SDK {apify})" in (ACTOR / "aimart_actor" / "actor.py").read_text()
 
 
 def test_the_store_page_and_the_owner_guide_state_the_real_events_and_prices() -> None:
@@ -903,3 +1413,19 @@ def test_the_store_page_and_the_owner_guide_state_the_real_events_and_prices() -
     assert "returned rows" not in readme  # an empty result is a successful, charged query
     discovery = (ROOT / "docs" / "discovery.md").read_text()
     assert "(apify.md)" in discovery
+
+
+def test_the_store_page_and_the_owner_guide_describe_the_exports() -> None:
+    """outputFormat is sold on the Store page: every format it takes, at the price of the
+    conversion, and the xlsx promise the engine keeps (text cells are never formulas)."""
+    readme = (ACTOR / "README.md").read_text()
+    guide = (ROOT / "docs" / "apify.md").read_text()
+    for fmt in OUTPUT_FORMATS:
+        assert f"`{fmt}`" in readme, fmt
+    assert "**at the same price**" in readme
+    assert "**every text cell is stored as text, never as a formula**" in readme
+    assert "no extra charge" in readme
+    # The owner's test run of an export, and the events table: file-converted covers it.
+    assert '`"outputFormat": "xlsx"`' in guide
+    assert "`export-001-sales.xlsx`" in guide
+    assert "with its export when `outputFormat` asks for one (one event for both)" in guide

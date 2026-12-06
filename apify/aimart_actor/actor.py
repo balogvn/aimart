@@ -1,10 +1,14 @@
-"""The Apify side: input, the run's storages and pay-per-event charging (apify SDK 4.2.0).
+"""The Apify side: input, the run's storages and pay-per-event charging (apify SDK 4.2.1).
 
 Charging is read from the SDK's ``ChargingManager`` (docs.apify.com/sdk/python/docs/concepts/
 pay-per-event). On the platform the prices come from the Actor's monetization settings; with
 ``ACTOR_TEST_PAY_PER_EVENT=true`` locally every event costs $1 and nothing is billed (the charges
 are logged to a local ``charging-log`` dataset), so ``ACTOR_MAX_TOTAL_CHARGE_USD`` exercises the
 limit. A run that is not pay-per-event (before the owner sets prices) charges nothing.
+
+The SDK internals cited here and in ``core`` were read in apify 4.2.0's source. 4.2.1, pinned
+since the move to aimart-parquet 0.3.0 (2026-12-02), is a patch release with the same
+dependencies whose source was not re-read (docs/apify.md, known limitations).
 """
 
 from __future__ import annotations
@@ -16,10 +20,10 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 from apify import Actor
+from apify_client.errors import NotFoundError
 
 from aimart_actor.core import (
     DATASET_ITEM_EVENT,
-    PARQUET_CONTENT_TYPE,
     build_service,
     pricing_problem,
     run,
@@ -73,16 +77,28 @@ class ApifyPlatform:
         result = await Actor.charge(event, idempotency_key=key)
         return result.charged_count >= 1
 
-    async def save(self, key: str, path: Path) -> str:
+    async def save(self, key: str, path: Path, *, content_type: str) -> str:
         data = await anyio.Path(path).read_bytes()
-        await self._kvs.set_value(key, data, content_type=PARQUET_CONTENT_TYPE)
+        await self._kvs.set_value(key, data, content_type=content_type)
         # A record's public URL carries a signature when the store is restricted, and stays
         # valid as long as the record exists (docs.apify.com/account/collaboration/
         # general-resource-access, "Pre-signed URLs").
         return await self._kvs.get_public_url(key)
 
     async def discard(self, key: str) -> None:
-        await self._kvs.delete_value(key)
+        try:
+            await self._kvs.delete_value(key)
+        except NotFoundError:
+            # No such record, which is what a withdrawal wants: it names every file an input
+            # may have stored, and the local file storage ignores a missing key too (crawlee
+            # 1.11.2). apify-client 3.5.1 raises its NotFoundError for any 404.
+            return
+
+    async def exists(self, key: str) -> bool:
+        # A HEAD request on the platform: apify-client 3.5.1 answers False for a 404 and
+        # raises for any other error, which fails the run before that input is reported (a
+        # restart asks again).
+        return await self._kvs.record_exists(key)
 
     async def push(self, item: dict[str, Any]) -> None:
         await Actor.push_data(item)
