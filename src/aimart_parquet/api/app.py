@@ -587,6 +587,16 @@ def create_app(
     async def llms() -> str:
         return discovery.llms_txt(settings)
 
+    # For crawlers that asked for them and got a 404 (tests/integration/test_crawler_files.py).
+    # /.well-known/agent-card.json stays a 404: an A2A Agent Card's interfaces must speak A2A.
+    @app.get("/robots.txt", include_in_schema=False, response_class=PlainTextResponse)
+    async def robots() -> str:
+        return discovery.robots_txt(settings)
+
+    @app.get("/.well-known/glama.json", include_in_schema=False)
+    async def glama() -> dict[str, Any]:
+        return discovery.GLAMA_JSON
+
     @app.get("/.well-known/x402", include_in_schema=False)
     async def well_known_x402() -> dict[str, Any]:
         return pay.discovery_document() if pay else {"x402Version": 2, "resources": []}

@@ -417,6 +417,8 @@ FREE_HTTP: list[tuple[str, str, dict[str, Any]]] = [
     ("GET", "/health", {}),
     ("GET", "/pricing", {}),
     ("GET", "/llms.txt", {}),
+    ("GET", "/robots.txt", {}),
+    ("GET", "/.well-known/glama.json", {}),
     ("GET", "/openapi.json", {}),
     ("GET", "/docs", {}),
     ("GET", "/.well-known/x402", {}),
