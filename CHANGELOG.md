@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.4.0](https://github.com/balogvn/aimart/compare/v0.3.1...v0.4.0) (2026-12-06)
+
+
+### Features
+
+* **apify:** the Actor wraps aimart-parquet 0.3.0 and offers its output formats ([afd89c9](https://github.com/balogvn/aimart/commit/afd89c940e6ee800913986f338c3eb3986b591e0))
+* **demand:** count what agents are refused and choose, and keep it across deploys ([c73478f](https://github.com/balogvn/aimart/commit/c73478f9a46927a81adc16ab52efdb1f9dc8fa4d))
+* **discovery:** serve robots.txt and glama.json, and answer the MCP endpoint at a broken address ([1e7eec1](https://github.com/balogvn/aimart/commit/1e7eec1a4db145419e4a5174477ecaa1fca69af8))
+* **discovery:** serve robots.txt and glama.json, and answer the MCP endpoint at a broken address ([98e0c24](https://github.com/balogvn/aimart/commit/98e0c24242c2439970077d875a1db13db6cfc1a1))
+
+
+### Bug fixes
+
+* **apify:** a restart never reports deleted files as delivered, and a failed delete is retried ([1d5f932](https://github.com/balogvn/aimart/commit/1d5f93270dce8dc66be107098066b10eaca9f530))
+* **docker:** upgrade OpenSSL to 3.5.10-1~deb13u1 in the image (CVE-2026-107494, CVE-2026-124709) ([48ed920](https://github.com/balogvn/aimart/commit/48ed9203a45af500ab43828e4de03290bedc527a))
+* **docker:** upgrade OpenSSL to 3.5.10-1~deb13u1 in the image (CVE-2026-107494, CVE-2026-124709) ([9683147](https://github.com/balogvn/aimart/commit/96831475394bd9ad77c197b0a6bcccf6ab2392ef))
+
 ## [0.3.1](https://github.com/balogvn/aimart/compare/v0.3.0...v0.3.1) (2026-12-02)
 
 
