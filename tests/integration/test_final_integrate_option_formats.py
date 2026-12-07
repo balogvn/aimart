@@ -19,6 +19,7 @@ file (.por) with any ``encoding`` was a 500: pyreadstat's read_por takes none.
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -82,7 +83,10 @@ READ: list[tuple[str | None, dict[str, Any], str]] = [
 
 
 def _id(value: Any) -> str:
-    return json.dumps(value)[:40]
+    # Letters, digits, '.', '_' and '-' only. pytest escapes a backslash (JSON's \" and \n)
+    # in an id, and when one process collects the tests twice, as mutmut does, it escapes the
+    # ids it made the first time again: the test is not found, and the run stops (exit 4).
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", json.dumps(value))[:40].strip("-")
 
 
 async def _mcp(h: kit.AppHarness, args: dict[str, Any]) -> tuple[bool, dict[str, Any], bool]:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -215,7 +216,11 @@ REST += [
 
 
 def _id(value: Any) -> str | None:
-    return json.dumps(value)[:60] if isinstance(value, dict) else None
+    # Letters, digits, '.', '_' and '-' only, for every value (a newline in a message as much as
+    # JSON's \" and \n): pytest escapes a backslash in an id, and when one process collects
+    # the tests twice, as mutmut does, it escapes the ids it made the first time again, so the
+    # test is not found and the run stops (exit 4).
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", json.dumps(value))[:60].strip("-") or None
 
 
 async def _signature(h: kit.AppHarness, path: str, good: dict[str, Any]) -> dict[str, str]:
@@ -382,7 +387,7 @@ SURROGATES: list[tuple[str, dict[str, Any], str]] = [
 ]
 
 
-@pytest.mark.parametrize(("path", "body", "field"), SURROGATES, ids=lambda v: _id(v) or v)
+@pytest.mark.parametrize(("path", "body", "field"), SURROGATES, ids=_id)
 @pytest.mark.parametrize("paying", [False, True], ids=["unpaid", "paid"])
 async def test_lone_surrogates_are_refused_before_the_quote(
     path: str,

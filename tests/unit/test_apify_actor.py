@@ -82,6 +82,13 @@ class StubPlatform:
     fail: list[str] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        # Its own copies of what it uses up: a parametrized list is made once per process, so
+        # when one process runs the suite twice (mutmut does), the second run found it empty.
+        self.charge_answers = list(self.charge_answers)
+        self.kill_after = set(self.kill_after)
+        self.fail = list(self.fail)
+
     def _step(self, name: str) -> None:
         if name in self.kill_after:
             self.kill_after.discard(name)

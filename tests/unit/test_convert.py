@@ -76,14 +76,18 @@ class TestUnwrap:
 
 
 class TestWrappedInputs:
+    # Fixed ids: pytest named these after the bytes, and gzip writes the time into its header, so
+    # the ids changed between runs and mutmut could not find again the tests it had recorded
+    # ("not found", pytest's exit code 4). mtime=0 keeps the bytes the same as well.
     @pytest.mark.parametrize(
         ("name", "data"),
         [
-            ("a.csv.gz", gzip.compress(CSV.encode())),
+            ("a.csv.gz", gzip.compress(CSV.encode(), mtime=0)),
             ("a.csv.bz2", bz2.compress(CSV.encode())),
             ("a.zip", kit.zip_bytes({"inner/a.csv": CSV.encode(), "__MACOSX/._a.csv": b"x"})),
-            ("a.gz", gzip.compress(CSV.encode())),
+            ("a.gz", gzip.compress(CSV.encode(), mtime=0)),
         ],
+        ids=["csv.gz", "csv.bz2", "zip", "gz"],
     )
     def test_compressed_csv(self, tmp_path, name, data) -> None:
         result = kit.convert_bytes(tmp_path, name, data)
