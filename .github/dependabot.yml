@@ -52,6 +52,12 @@ updates:
       prefix-development: chore(deps-dev)
     labels: [dependencies, python]
     open-pull-requests-limit: 10
+    ignore:
+      # DuckDB 2.0 removed Relation.fetchone() and more: its PR (#30) failed 1,237 tests and was
+      # merged anyway on 2026-12-07, then reverted. pyproject.toml caps it below 2; moving to
+      # 2.x is a migration of the engine, done by hand (AGENTS.md), not a version bump.
+      - dependency-name: duckdb
+        update-types: ["version-update:semver-major"]
 
   # The Dockerfile's FROM lines are digest-pinned; this proposes new digests as PRs.
   - package-ecosystem: docker

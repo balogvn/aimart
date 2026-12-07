@@ -22,7 +22,10 @@ classifiers = [
 dependencies = [
   "charset-normalizer>=3.5.2",
   "cryptography>=48.0.0",  # ML-DSA (FIPS 204) ships in the standard wheels from 48
-  "duckdb>=1.5.6",
+  # Below 2: DuckDB 2.0 removed Relation.fetchone() and more (1,237 tests failed, PR #30), and
+  # a fresh `pip install aimart-parquet` of 0.4.1 or older now gets it. Moving to 2.x is its
+  # own migration (AGENTS.md).
+  "duckdb>=1.5.6,<2",
   "fastapi>=0.143.0",
   "httpx>=0.28.1",
   "json-repair>=0.64.0",
