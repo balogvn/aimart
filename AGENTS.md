@@ -464,6 +464,17 @@ each pinned in `tests/unit/test_fix_csv_memory.py`:
   gzip of cp1252 0x80 bytes ('€', three bytes of UTF-8) wrote 3x the cap before the job's
   watchdog stopped it, a 413 that blamed the job's memory where d83c738 refused the stream (CS2,
   and `integration/test_final_integrate_stream_cap.py`).
+- **A dependency PR merged with its checks red.** On 2026-12-07 Dependabot's DuckDB 2.0.1 PR
+  (#30: 1,237 tests failed; 2.0 removed `Relation.fetchone()`) and its runtime bundle (#75, which
+  also rewrote `apify/requirements.txt`: the Actor's reviewed pins, Apify SDK 4.2.1 to 4.3.0, and
+  with #30 and #45 DuckDB 2.0.1 and web3 8 under aimart-parquet 0.3.0) were merged red; the
+  bundle shipped as 0.4.1, safe only because the service's lock still held DuckDB 1.5.6. And
+  `duckdb>=1.5.6` had no upper bound, so a fresh `pip install` of any release got DuckDB 2.0 and
+  failed every conversion. Now: `duckdb>=1.5.6,<2`, Dependabot ignores DuckDB majors, and
+  `unit/test_dependency_bounds.py` holds all four places. DuckDB 2.x is a migration of the engine
+  (every `.fetchone()` on a relation, the relation calls mypy flags), done by hand, never a bump.
+  Never merge a PR whose checks are red; Dependabot's `apify/requirements.txt` changes fail
+  `unit/test_apify_actor.py` by design (the Actor's pins move only by docs/apify.md's procedure).
 
 ## Bug classes guarded since the review of 6f99145
 
