@@ -19,7 +19,7 @@ wheels = [
 
 [[package]]
 name = "aimart-parquet"
-version = "0.4.1"
+version = "0.4.2"
 source = { editable = "." }
 dependencies = [
     { name = "charset-normalizer" },
