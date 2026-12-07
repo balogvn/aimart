@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.2](https://github.com/balogvn/aimart/compare/v0.4.1...v0.4.2) (2026-12-07)
+
+
+### Bug fixes
+
+* **deps:** Bump duckdb from 1.5.6 to 2.0.1 ([da00ceb](https://github.com/balogvn/aimart/commit/da00ceb3ef0f609bb2f39a7165516acd0f6bfa37))
+* **deps:** Bump web3 from 7.16.0 to 8.0.0 ([403b5ff](https://github.com/balogvn/aimart/commit/403b5fffcf4786ece48c736076126cb595f6d914))
+* **deps:** keep DuckDB below 2 everywhere, and restore the Apify Actor's reviewed pins ([de6295f](https://github.com/balogvn/aimart/commit/de6295f4e4dc5763b4a7a80287efadb819a7dfd0))
+* **deps:** keep DuckDB below 2 everywhere, and restore the Apify Actor's reviewed pins ([59881eb](https://github.com/balogvn/aimart/commit/59881eb04576bf4e7d6facd7e1576c4b558bebaa))
+
 ## [0.4.1](https://github.com/balogvn/aimart/compare/v0.4.0...v0.4.1) (2026-12-07)
 
 
