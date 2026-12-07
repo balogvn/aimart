@@ -33,7 +33,7 @@ def test_the_service_lock_holds_duckdb_1() -> None:
 
 
 def test_the_apify_actor_pins_duckdb_1() -> None:
-    pins = (ROOT / "apify" / "requirements.txt").read_text(encoding="utf-8")
+    pins = (ROOT / "apify" / "requirements.lock").read_text(encoding="utf-8")
     [version] = re.findall(r"^duckdb==(\S+)", pins, flags=re.MULTILINE)
     assert version.startswith("1."), version
 

@@ -187,6 +187,12 @@ jobs:
             --output-file "$RUNNER_TEMP/requirements.txt"
           uvx pip-audit==2.10.1 --strict --disable-pip --progress-spinner off \
             --requirement "$RUNNER_TEMP/requirements.txt"
+      # The Apify Actor's image ships its own hashed pins, a .lock so Dependabot leaves them to
+      # docs/apify.md's procedure: a known vulnerability in one shows here.
+      - name: pip-audit (the Apify Actor's pins)
+        run: |
+          uvx pip-audit==2.10.1 --strict --disable-pip --progress-spinner off \
+            --requirement apify/requirements.lock
 
   container:
     name: container (build, Trivy, smoke)

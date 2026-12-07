@@ -473,8 +473,10 @@ each pinned in `tests/unit/test_fix_csv_memory.py`:
   failed every conversion. Now: `duckdb>=1.5.6,<2`, Dependabot ignores DuckDB majors, and
   `unit/test_dependency_bounds.py` holds all four places. DuckDB 2.x is a migration of the engine
   (every `.fetchone()` on a relation, the relation calls mypy flags), done by hand, never a bump.
-  Never merge a PR whose checks are red; Dependabot's `apify/requirements.txt` changes fail
-  `unit/test_apify_actor.py` by design (the Actor's pins move only by docs/apify.md's procedure).
+  Never merge a PR whose checks are red. The Actor's pins move only by docs/apify.md's
+  procedure: they are `apify/requirements.lock`, not `.txt`, because Dependabot's uv updates
+  read every `.txt` and `.in` one folder below the root and kept proposing them (#82, #84,
+  #85); CI's audit job checks them for known vulnerabilities instead.
 
 ## Bug classes guarded since the review of 6f99145
 
