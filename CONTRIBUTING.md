@@ -46,7 +46,8 @@ AGENTS.md, under "Bugs already paid for".
   `tests/quantum/test_quantum_wire.py` is a complete paid-flow example.
 - **Mutation-test money paths.** For every test that guards money, break the code on purpose
   (rename a paid route, settle on error, drop a discovery field) and confirm the test fails.
-  `make mutate` runs mutmut over the payment and security modules.
+  `make mutate` runs mutmut over the payment and security modules (Linux only; elsewhere, run
+  the "Mutation testing" workflow from GitHub Actions).
 - **Discovery fields need tests.** Fields that matter for discovery but do nothing for
   function (Bazaar `extensions`, OpenAPI `x-payment-info`, `resource.url`, server-card
   fields) each need a test that fails when the field is missing.

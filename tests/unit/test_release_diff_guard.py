@@ -329,7 +329,7 @@ def test_the_managed_set_is_what_release_please_config_names() -> None:
     [("e813ae0", 0), ("6b5677e", 0), ("c157568", 1)],  # 0.1.0, 0.1.1, and the 0.1.2 incident
 )
 def test_the_real_release_merges(merge: str, status: int) -> None:
-    """Runs only where this repository's history is present (not in a shallow CI checkout)."""
+    """Runs only at the top of this repository's own checkout, with its history (not shallow)."""
     top = subprocess.run(
         ["git", "-C", str(ROOT), "rev-parse", "--show-toplevel"],
         capture_output=True,
@@ -339,7 +339,8 @@ def test_the_real_release_merges(merge: str, status: int) -> None:
     )
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != ROOT:
         # mutmut runs the suite in mutants/, a copy inside the checkout: git finds the history
-        # one level up, but the files the guard reads would be the copy's, not that commit's.
+        # one level up, but reads each path the guard diffs (`git diff -- <path>`) from mutants/,
+        # matches nothing, and the guard reports every managed file as changed.
         pytest.skip("not the top of this repository's own checkout")
     present = subprocess.run(
         ["git", "-C", str(ROOT), "cat-file", "-e", f"{merge}^1^{{commit}}"],

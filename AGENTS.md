@@ -41,7 +41,7 @@ Python 3.13 venv at `.venv`, managed by uv. If `uv` is not on PATH, pass `UV=/pa
 | `make mcp` | `aimart-parquet mcp`: free local stdio MCP |
 | `make docker` | `docker build -t aimart-parquet:dev .` |
 | `make smoke URL=https://host` | `scripts/smoke.py`: decodes live 402s and checks prices, payTo, network (`SMOKE_ARGS="--expect-pay-to 0x..."`) |
-| `make mutate` | `mutmut run`: the whole package is copied (`source_paths`), only `payments/`, `sources.py`, `engine/safety.py`, `engine/tabular.py` and `engine/duck.py` are mutated (`only_mutate`; see `[tool.mutmut]`). Linux only (its forkserver workers crash on macOS): run it from GitHub Actions, "Mutation testing", Run workflow |
+| `make mutate` | `mutmut run`: the whole package is copied (`source_paths`), only `payments/`, `sources.py`, `engine/safety.py`, `engine/tabular.py` and `engine/duck.py` are mutated (`only_mutate`; see `[tool.mutmut]`). Linux only (its forkserver workers crash on macOS): run it from GitHub Actions, "Mutation testing", Run workflow (ten jobs, split by the last digit of each mutant's number). `MUTANTS='aimart_parquet.sources.*'` runs only the mutants a pattern matches |
 
 Make targets run through `uv run --frozen`, which never rewrites `uv.lock`. For a single test,
 call the venv directly: `.venv/bin/pytest tests/unit/test_detect.py -q -k magic`. The CLI also
@@ -304,8 +304,8 @@ more; "tamper-proof via quantum kernels" is not a real technique and must not be
   `make mutate` (mutmut) records ids in one pytest run and asks for them by name in the next.
   No time or randomness in a value pytest names (gzip `mtime=0`), and an `ids=` function or
   list gives plain characters, no backslash: pytest keeps the ids it made on the mark and
-  escapes them again on the second collection, so ids carrying JSON's `\"` were "not found"
-  and the weekly run stopped (exit 4).
+  escapes them again on the second collection, so ids carrying JSON's `\"` are "not found"
+  (pytest exit 4) and mutmut quietly marks every mutant those tests cover "suspicious", untested.
 
 ## Security rules
 

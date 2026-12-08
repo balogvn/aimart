@@ -63,7 +63,7 @@ it is omitted.
   isolated jobs need an `if __name__ == "__main__":` guard. Put scratch scripts in the scratchpad,
   not the repo.
 - For each test the change relies on, say whether it would fail if the bug were reintroduced
-  (mutate it in your head, or with `make mutate`). A test that cannot fail is not coverage.
+  (mutate it in your head, or with `make mutate` on Linux). A test that cannot fail is not coverage.
 - Do not edit files under `src/`. Report.
 
 ## Report

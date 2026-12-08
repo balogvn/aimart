@@ -6,7 +6,9 @@
 # survivor is a bug that a green suite would ship.
 #
 # Weekly and on demand, never per PR: a full run takes a long time. It reports, it does not gate.
-# Results (stats, every survivor's diff) are uploaded as an artifact and summarised on the run.
+# Ten jobs share the ~5,000 mutants (one job alone ran past GitHub's 5-hour limit and reported
+# nothing). The report job merges their results into one summary on the run and one artifact:
+# every mutant's status and every survivor's diff.
 name: Mutation testing
 
 on:
@@ -22,11 +24,18 @@ concurrency:
 
 jobs:
   mutmut:
-    name: mutmut
+    name: mutmut (mutants ending in ${{ matrix.digit }})
     runs-on: ubuntu-latest
     timeout-minutes: 300
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # A mutant's name ends in its number, so the ten digits give every mutant to one job, and
+        # each function's mutants spread over all ten: 2.0 to 2.8 hours of tests per job if every
+        # mutant survived (measured in one process), which the runner's four workers then share.
+        digit: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
@@ -42,43 +51,113 @@ jobs:
           cache-dependency-glob: uv.lock
       - run: uv sync --all-extras --frozen
       - name: Run mutmut
-        # The same entry point as `make mutate`.
-        run: make mutate RUN="uv run --frozen --no-sync"
+        # The same entry point as `make mutate`. The pattern matches mutant names and no
+        # function's: mutmut's clean run tests only the functions a pattern names, so "*4" would
+        # check the unmutated suite against x_decode_base64's tests alone.
+        # Its own limit, below the job's: a run that overruns still collects and uploads what it
+        # finished (mutmut saves each result as it comes).
+        timeout-minutes: 270
+        env:
+          DIGIT: ${{ matrix.digit }}
+          # mutmut's stats and clean runs happen in a forked child that ends with os._exit:
+          # unbuffered, their output (debug = true in [tool.mutmut]) reaches the log when one fails.
+          PYTHONUNBUFFERED: "1"
+        run: make mutate RUN="uv run --frozen --no-sync" MUTANTS="*__mutmut_*${DIGIT}"
       - name: Collect results
         if: always()
+        env:
+          DIGIT: ${{ matrix.digit }}
         run: |
           set -uo pipefail
-          mkdir -p mutation-report
-          uv run --frozen --no-sync mutmut export-cicd-stats
-          if [ -f mutants/mutmut-cicd-stats.json ]; then
-            cp mutants/mutmut-cicd-stats.json mutation-report/stats.json
-          fi
-          uv run --frozen --no-sync mutmut results > mutation-report/not-killed.txt || true
-          grep -E ': survived$' mutation-report/not-killed.txt | sed -E 's/^ +//; s/: survived$//' \
-            > mutation-report/survivors.txt || true
+          out="mutation-shard-${DIGIT}"
+          mkdir -p "$out"
+          # Every mutant's status as this job saw it: the other jobs' mutants are "not checked".
+          uv run --frozen --no-sync mutmut results --all true | sed -E 's/^ +//' > "$out/status.txt" || true
+          grep -E ': survived$' "$out/status.txt" | sed -E 's/: survived$//' > "$out/survivors.txt" || true
           # Every survivor's diff, uncapped: the artifact is where a reviewer works from.
           while read -r name; do
             uv run --frozen --no-sync mutmut show "$name"
             echo
-          done < mutation-report/survivors.txt > mutation-report/survivors.diff
-      - name: Summarise
+          done < "$out/survivors.txt" > "$out/survivors.diff"
+          # Each mutant's time and exit code (debug = true), for when a job runs long.
+          cp mutants/mutmut-debug.log "$out/" 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
+        with:
+          name: mutation-shard-${{ matrix.digit }}
+          path: mutation-shard-${{ matrix.digit }}/
+          if-no-files-found: warn
+          retention-days: 7
+
+  report:
+    name: report
+    needs: mutmut
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-shard-*
+          path: shards
+      - name: Merge and summarise
+        env:
+          JOBS: ${{ needs.mutmut.result }}
         run: |
           set -uo pipefail
-          stats=mutation-report/stats.json
+          shopt -s nullglob
+          mkdir -p mutation-report
+          report=mutation-report/status.txt
+          : > "$report"
+          shards=(shards/*/status.txt)
+          if [ "${#shards[@]}" -gt 0 ]; then
+            # Each mutant's status from the job that tested it, "not checked" if none did: a job
+            # that failed or ran out of time leaves its mutants unchecked in every list.
+            awk -F': ' '!($1 in s) || s[$1] == "not checked" { s[$1] = $2 }
+              END { for (k in s) print k ": " s[k] }' "${shards[@]}" | sort > "$report"
+          fi
+          grep -E ': survived$' "$report" | sed -E 's/: survived$//' > mutation-report/survivors.txt || true
+          diffs=(shards/*/survivors.diff)
+          if [ "${#diffs[@]}" -gt 0 ]; then
+            cat "${diffs[@]}" > mutation-report/survivors.diff
+          fi
+          count() { grep -c ": $1\$" "$report" || true; }
+          total="$(wc -l < "$report")"
+          killed="$(count killed)"
+          survived="$(count survived)"
+          unchecked="$(count 'not checked')"
           {
             echo "### Mutation testing"
-            if [ -f "$stats" ]; then
-              jq -r '"killed \(.killed) / total \(.total); survived \(.survived); no tests \(.no_tests); timeout \(.timeout); suspicious \(.suspicious); segfault \(.segfault); skipped \(.skipped)"' "$stats"
-              jq -r 'if (.killed + .survived) > 0 then "Mutation score (killed / (killed + survived)): \((.killed * 1000 / (.killed + .survived) | floor) / 10)%" else "No mutants were tested." end' "$stats"
-            else
-              echo "No statistics: mutmut did not finish. See the run log."
-            fi
-            count="$(wc -l < mutation-report/survivors.txt 2>/dev/null || echo 0)"
             echo
-            echo "Survivors: ${count} (all listed below; diffs in the mutation-report artifact)"
+            echo "Mutation jobs: ${JOBS}"
+            if [ "$total" -eq 0 ]; then
+              echo
+              echo "No results: no job listed its mutants. See the jobs' logs."
+            else
+              echo
+              echo "Mutants: ${total}"
+              echo '```'
+              sed -E 's/^.*: //' "$report" | sort | uniq -c | sort -rn
+              echo '```'
+              if [ $((killed + survived)) -gt 0 ]; then
+                score=$((killed * 1000 / (killed + survived)))
+                echo "Mutation score (killed / (killed + survived)): $((score / 10)).$((score % 10))%"
+              else
+                echo "No mutants were tested."
+              fi
+              if [ "$unchecked" -gt 0 ]; then
+                echo
+                echo "**Incomplete:** ${unchecked} mutants were not checked (a job failed or ran out of time: see its log). mutmut tests the quickest mutants first, so the score leaves out the slowest."
+              fi
+            fi
+            echo
+            echo "Survivors: $(wc -l < mutation-report/survivors.txt) (all listed below; diffs in the mutation-report artifact)"
             echo '```'
-            cat mutation-report/survivors.txt 2>/dev/null || true
+            cat mutation-report/survivors.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

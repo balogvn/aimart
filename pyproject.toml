@@ -204,7 +204,8 @@ only_mutate = [
 ]
 # The tests run inside mutants/ and read the repository's own files (docs, README, deploy and
 # workflow configs, the Actor, server.json): every top-level entry but src/, tests/ and the lock
-# and pyproject (which mutmut copies itself), and .git (the one test reading it skips without it).
+# and pyproject (which mutmut copies itself). Not .git: from mutants/ git finds the checkout's
+# own, and the three tests that use git see they are in the copy and skip.
 also_copy = [
   ".dockerignore", ".github/", ".gitignore", ".pre-commit-config.yaml", ".python-version",
   ".release-please-manifest.json", "AGENTS.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md",
@@ -221,3 +222,7 @@ pytest_add_cli_args_test_selection = ["tests/"]
 # until mutmut's timeout, 27 minutes and more where a fresh process took 2. Linux only: on
 # macOS the forkserver's first child crashes (SIGSEGV); the weekly workflow runs on Linux.
 process_isolation = "forkserver"
+# Prints the whole-suite runs' test lines (stats, clean, forced fail). Those runs now happen in a
+# forked child, which loses the output mutmut prints when one fails: the log said only "failed to
+# collect stats". The workflow also sets PYTHONUNBUFFERED, or the child's last lines are lost too.
+debug = true

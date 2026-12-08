@@ -13,6 +13,8 @@ IMAGE ?= aimart-parquet:dev
 URL ?=
 # Extra smoke.py flags, e.g. SMOKE_ARGS="--expect-pay-to 0x... --expect-network eip155:8453"
 SMOKE_ARGS ?=
+# mutmut patterns: only the mutants they match, e.g. MUTANTS='aimart_parquet.sources.*'
+MUTANTS ?=
 
 .DEFAULT_GOAL := help
 .PHONY: help setup fmt lint type test check serve mcp docker smoke mutate
@@ -52,5 +54,5 @@ smoke: ## Decode live 402s and check prices/payTo/network: make smoke URL=https:
 	@test -n "$(URL)" || { echo "usage: make smoke URL=https://<host> [SMOKE_ARGS=...]"; exit 2; }
 	$(RUN) python scripts/smoke.py $(URL) $(SMOKE_ARGS)
 
-mutate: ## Mutation-test the money and security paths (slow; see [tool.mutmut])
-	$(RUN) mutmut run
+mutate: ## Mutation-test the money and security paths (slow, Linux only; see [tool.mutmut])
+	$(RUN) mutmut run $(foreach m,$(MUTANTS),'$(m)')

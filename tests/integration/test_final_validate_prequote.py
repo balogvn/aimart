@@ -219,7 +219,7 @@ def _id(value: Any) -> str | None:
     # Letters, digits, '.', '_' and '-' only, for every value (a newline in a message as much as
     # JSON's \" and \n): pytest escapes a backslash in an id, and when one process collects
     # the tests twice, as mutmut does, it escapes the ids it made the first time again, so the
-    # test is not found and the run stops (exit 4).
+    # test is not found (exit 4) and mutmut marks the mutants it covers "suspicious", untested.
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", json.dumps(value))[:60].strip("-") or None
 
 
