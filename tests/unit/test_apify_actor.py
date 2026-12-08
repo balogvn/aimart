@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTOR = ROOT / "apify"
+PINS = ACTOR / "requirements.lock"  # not a .txt: test_dependabot_leaves_the_pins_alone
 SAMPLE = ROOT / "docs" / "examples" / "sales.csv"
 SAMPLE_URL = "https://raw.githubusercontent.com/balogvn/aimart/main/docs/examples/sales.csv"
 if str(ACTOR) not in sys.path:
@@ -1355,15 +1356,30 @@ def test_the_image_installs_pinned_hashed_packages() -> None:
     # The xlsx export's writer, at 0.3.0's uv.lock: without it every xlsx export is a 500.
     assert pins["openpyxl"] == "3.1.5"
     assert pins["et-xmlfile"] == "2.0.0"
-    text = (ACTOR / "requirements.txt").read_text()
+    text = PINS.read_text()
     requirements = [line for line in text.splitlines() if re.match(r"^[a-z0-9]", line)]
     assert len(requirements) == len(pins)  # every requirement is an exact pin with hashes
     assert text.count("--hash=sha256:") >= len(pins)
 
 
 def pinned() -> dict[str, str]:
-    text = (ACTOR / "requirements.txt").read_text()
+    text = PINS.read_text()
     return dict(re.findall(r"^([a-z0-9._-]+)==(\S+) \\$", text, re.M))
+
+
+def test_dependabot_leaves_the_pins_alone() -> None:
+    """Dependabot's uv updates read every .txt and .in file one folder below the root (any whose
+    name says requirements, or whose lines all look like pins) and proposed rewriting these
+    reviewed pins (#82, #84, #85: web3 8, pycryptodome 4, a 32-package bundle). As a .lock they
+    move only by docs/apify.md's procedure; the image still installs exactly that file, and
+    CI's audit job checks it for known vulnerabilities."""
+    assert sorted(p.name for p in ACTOR.iterdir() if p.suffix in {".txt", ".in"}) == []
+    assert f"!{PINS.name}" in (ACTOR / ".dockerignore").read_text().splitlines()
+    dockerfile = (ACTOR / "Dockerfile").read_text()
+    assert f"COPY {PINS.name} ./" in dockerfile
+    assert f"--require-hashes --no-deps -r {PINS.name}" in dockerfile
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert f"--requirement apify/{PINS.name}" in ci
 
 
 def test_the_guide_and_the_image_state_the_pinned_versions() -> None:
@@ -1378,7 +1394,7 @@ def test_the_guide_and_the_image_state_the_pinned_versions() -> None:
     dockerfile = (ACTOR / "Dockerfile").read_text()
     assert f"(aimart-parquet {aimart} from PyPI, the apify SDK {apify})" in dockerfile
     assert "print('aimart-parquet', m.version('aimart-parquet'), 'apify'" in dockerfile
-    text = (ACTOR / "requirements.txt").read_text()
+    text = PINS.read_text()
     header = re.split(r"^[a-z0-9]", text, maxsplit=1, flags=re.M)[0]
     assert f"aimart-parquet {aimart} (published" in header
     assert f"apify {apify}" in " ".join(header.split())

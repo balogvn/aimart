@@ -223,10 +223,11 @@ Apify writes the invoice on the 11th of each month for the previous month and pa
 ## Updating the Actor (for maintainers)
 
 - The Actor is `apify/`: `.actor/` (definition and schemas Apify reads), `Dockerfile`,
-  `requirements.txt` (every package pinned with hashes), `aimart_actor/core.py` (the work,
-  tested in `tests/unit/test_apify_actor.py` without the Apify SDK) and `aimart_actor/actor.py`
-  (the SDK binding), and `README.md` (the Store page).
-- To move to a new `aimart-parquet` release, change its pin and regenerate `requirements.txt`
+  `requirements.lock` (every package pinned with hashes; a `.lock` so Dependabot, which reads
+  `.txt` files, leaves it alone), `aimart_actor/core.py` (the work, tested in
+  `tests/unit/test_apify_actor.py` without the Apify SDK) and `aimart_actor/actor.py` (the SDK
+  binding), and `README.md` (the Store page).
+- To move to a new `aimart-parquet` release, change its pin and regenerate `requirements.lock`
   from the repository's root at that release's commit (`$UV` is your uv; `git archive <tag> |
   tar -x -C <empty folder>` gives that tree without touching your checkout). The dependencies
   of `aimart-parquet` stay at its `uv.lock`; the packages only the Apify SDK brings are held to
@@ -241,7 +242,7 @@ Apify writes the invoice on the 11th of each month for the previous month and pa
     --exclude-newer 2026-11-17T00:00:00Z "${pins[@]}" --generate-hashes --no-header --no-annotate
   ```
 
-  Paste the output under the comment at the top of `apify/requirements.txt`, update the
+  Paste the output under the comment at the top of `apify/requirements.lock`, update the
   versions and dates in that comment, the versions in the Dockerfile's comment and in step 2
   above, and run `make check` (a test reads the pins and the versions these state). Check every
   name the Actor imports from `aimart_parquet` still exists in the new release, and when the

@@ -8,6 +8,10 @@
 # moving it; openpyxl 3.1.5 and et-xmlfile 2.0.0 write the xlsx export); the packages only the
 # SDK brings are the newest published by 2026-11-17. Regenerate with the command in
 # docs/apify.md ("Updating the Actor").
+#
+# A .lock, not requirements.txt: Dependabot reads every .txt and .in file one folder below the
+# repository's root and proposed rewriting these reviewed pins (#82, #84, #85). CI's audit job
+# checks them for known vulnerabilities.
 abnf==2.9.0 \
     --hash=sha256:45af3643da2281e34b03fba467bdeb09797f5552d140907a578c2d8ec10fcdd5 \
     --hash=sha256:8592e174c05cc6010f5250f2292b832993f92e2ae136d7618368ee89d649435e
