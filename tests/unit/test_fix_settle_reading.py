@@ -413,8 +413,8 @@ def test_the_sdk_still_has_the_private_helpers_the_settle_client_stands_on() -> 
     public = inspect.getsource(HTTPFacilitatorClient.settle)
     assert public.count("model_dump(by_alias=True, exclude_none=True)") == 2
     assert "payload.x402_version" in public
-    # The only names the subclass defines: everything else is the SDK's, verify included.
-    assert {n for n in vars(LenientSettleClient) if not n.startswith("__")} == {
-        "settle",
-        "_post_settle",
-    }
+    # The only names the subclass defines: everything else is the SDK's, verify included. While
+    # mutmut runs, it adds a copy of each method per mutant ("...__mutmut_<n>"): not ours.
+    assert {
+        n for n in vars(LenientSettleClient) if not n.startswith("__") and "__mutmut" not in n
+    } == {"settle", "_post_settle"}

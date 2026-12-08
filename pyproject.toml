@@ -190,13 +190,39 @@ exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "@overload", "
 
 # ---------------------------------------------------------------- mutmut
 [tool.mutmut]
+# The whole package is copied into mutants/: mutmut puts mutants/src first on sys.path and drops
+# src, so with only the files below copied, `aimart_parquet` imported as a namespace package with
+# no __init__, and every weekly run failed collecting tests (2026-11-01 to 2026-12-06).
+source_paths = ["src/aimart_parquet/"]
 # Money and security paths: a surviving mutant here is a bug the suite cannot see.
-source_paths = [
-  "src/aimart_parquet/payments/",
+only_mutate = [
+  "src/aimart_parquet/payments/*",
   "src/aimart_parquet/sources.py",
   "src/aimart_parquet/engine/safety.py",
   "src/aimart_parquet/engine/tabular.py",
   "src/aimart_parquet/engine/duck.py",
 ]
+# The tests run inside mutants/ and read the repository's own files (docs, README, deploy and
+# workflow configs, the Actor, server.json): every top-level entry but src/, tests/ and the lock
+# and pyproject (which mutmut copies itself). Not .git: from mutants/ git finds the checkout's
+# own, and the three tests that use git see they are in the copy and skip.
+also_copy = [
+  ".dockerignore", ".github/", ".gitignore", ".pre-commit-config.yaml", ".python-version",
+  ".release-please-manifest.json", "AGENTS.md", "CHANGELOG.md", "CODE_OF_CONDUCT.md",
+  "CONTRIBUTING.md", "Dockerfile", "LICENSE", "Makefile", "README.md", "SECURITY.md", "apify/",
+  "deploy/", "docs/", "glama.json", "proposed-agent-config/", "release-please-config.json",
+  "scripts/", "server.json", "skills/",
+]
 pytest_add_cli_args = ["-m", "not slow and not network and not testnet", "-p", "no:cacheprovider"]
 pytest_add_cli_args_test_selection = ["tests/"]
+# Each mutant's tests run in a worker forked from a server process that has only collected the
+# tests (mutmut's choice for suites that are not fork-safe). Forked from the main process (the
+# default), a worker inherits the state of two whole test runs (DuckDB's threads, the service's
+# job processes): on macOS a mutant no test catches, which runs every test it reaches, hung
+# until mutmut's timeout, 27 minutes and more where a fresh process took 2. Linux only: on
+# macOS the forkserver's first child crashes (SIGSEGV); the weekly workflow runs on Linux.
+process_isolation = "forkserver"
+# Prints the whole-suite runs' test lines (stats, clean, forced fail). Those runs now happen in a
+# forked child, which loses the output mutmut prints when one fails: the log said only "failed to
+# collect stats". The workflow also sets PYTHONUNBUFFERED, or the child's last lines are lost too.
+debug = true

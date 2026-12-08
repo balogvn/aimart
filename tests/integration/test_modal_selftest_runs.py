@@ -50,11 +50,14 @@ def deployed_selftest() -> Callable[[], Awaitable[dict[str, Any]]]:
     return selftest
 
 
-async def test_the_deploy_selftest_passes_with_this_code(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # The settings Modal gives it, from the environment, as there; no .env from a checkout.
-    monkeypatch.chdir(tmp_path)
+async def test_the_deploy_selftest_passes_with_this_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The settings Modal gives it, from the environment, as there; no .env from a checkout. Not
+    # by changing directory: the job child's forkserver re-imports the runner's __main__, and
+    # under mutmut that reads mutmut's config from the working directory (it crashed in a temp
+    # directory, so `make mutate` could not collect the suite).
+    from aimart_parquet.config import Settings
+
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
     monkeypatch.setenv("AIMART_PUBLIC_BASE_URL", kit.BASE_URL)
     monkeypatch.setenv("AIMART_PAY_TO_EVM", kit.PAY_TO_EVM)
     monkeypatch.setenv("AIMART_SIGNING_SECRET", "test-signing-secret")

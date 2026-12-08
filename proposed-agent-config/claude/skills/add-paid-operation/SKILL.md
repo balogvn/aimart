@@ -69,7 +69,8 @@ purpose and watch a test go red, then revert:
 - rename the MCP tool (expect: "MCP unpaid returns isError" fails);
 - make the service return a result instead of raising on bad input (expect: "zero settles" fails).
 
-`make mutate` runs mutmut over `payments/` and the security modules for the systematic version.
+`make mutate` runs mutmut over `payments/` and the security modules for the systematic version
+(Linux only; elsewhere, run the "Mutation testing" workflow from GitHub Actions).
 
 ## Done when
 

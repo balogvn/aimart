@@ -493,7 +493,7 @@ Python 3.12+ (the repo pins 3.13), managed with [uv](https://docs.astral.sh/uv/)
 | `make mcp` | the free local stdio MCP server |
 | `make docker` | build the image |
 | `make smoke URL=https://host` | decode a live deployment's 402s and check prices, payTo and network |
-| `make mutate` | mutation-test the money and security paths |
+| `make mutate` | mutation-test the money and security paths (Linux only) |
 
 The CLI converts single files too: `aimart-parquet convert data.sav -o data.parquet` and
 `aimart-parquet inspect data.parquet`. The contributor guide is
