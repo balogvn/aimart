@@ -312,10 +312,15 @@ jobs:
       - name: Every job passed or was skipped by design
         env:
           RESULTS: ${{ toJSON(needs) }}
-          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        # Pass only what is allowed, rather than fail only on what is listed: GitHub also reports
+        # results its docs leave out, e.g. "abandoned" for a job that never got a runner (the
+        # macOS tests on 2026-12-08), and checking only failure and cancelled let that pass.
+        # --argjson, not stdin: jq 1.6's -e exits 0 on empty input; this fails on anything
+        # unreadable.
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if [ "$FAILED" = "true" ]; then
-            echo "::error::at least one required job failed or was cancelled"
+          if ! jq -n -e --argjson needs "$RESULTS" \
+            '$needs | length > 0 and all(.[]; .result == "success" or .result == "skipped")' > /dev/null; then
+            echo "::error::at least one required job did not pass: it failed, was cancelled, or never ran"
             exit 1
           fi
