@@ -33,27 +33,29 @@ only option shown), **MCP Market** (free queue of 4 to 6 weeks; little traffic),
 registries (they need a real A2A endpoint), and ERC-8004 registries (a wallet signature, and no
 sign that buyers search them).
 
-## Why settling payments does not list us
+## Which payments list us
 
 Facilitator catalogs (Coinbase CDP's Bazaar, PayAI, Dexter) list the resources that settled
-through that facilitator. The service settles through xpay, then Primer, and neither publishes
-a catalog (`/discovery/resources` answers 404 on both). The indexes that crawl "the x402
-ecosystem" mostly read those catalogs (Agent402 reads CDP, PayAI, GoPlausible and Solvador), so
-real payments did not put the service in them: the origin is registered with each index
-instead (section 3).
+through that facilitator. Until release 0.2.0 the service settled through xpay, then Primer,
+and neither publishes a catalog (`/discovery/resources` answers 404 on both). The indexes that
+crawl "the x402 ecosystem" mostly read those catalogs (Agent402 reads CDP, PayAI, GoPlausible
+and Solvador), so real payments did not put the service in them: the origin is registered with
+each index instead (section 3).
 
-CDP's facilitator lists automatically, and the service can now use it: with a CDP Secret API
-key in the `production` environment (`AIMART_CDP_API_KEY_ID`, `AIMART_CDP_API_KEY_SECRET`),
-CDP settles Base first, ahead of xpay and Primer ([payments.md](payments.md)). It is not a
-default because it needs that key, which only the owner can create, and charges $0.001 per
-settlement after the first 1,000 a month, half the margin of a $0.002 call
-([economics.md](economics.md)). What lists the service, per CDP's documentation and the x402
-Bazaar spec: a payment for a route that **settles through CDP**, whose payload echoes the
-`bazaar` extension of that route's 402. Every paid REST route here declares one, and the x402
-SDKs' clients echo it. Each route is listed after its own first such payment, asynchronously
-(CDP says within about 15 minutes); a route nobody paid for through CDP is not listed, and
-settlements through xpay or Primer do not count. agentic.market shows what the Bazaar holds.
-The steps, and how to check the listing, are in
+CDP's facilitator lists automatically, and the hosted service has settled through it since
+0.2.0 (deployed 2026-11-26): with a CDP Secret API key in the `production` environment
+(`AIMART_CDP_API_KEY_ID`, `AIMART_CDP_API_KEY_SECRET`), CDP settles Base first, ahead of xpay
+and Primer ([payments.md](payments.md)). It is not the software's default because it needs
+that key, which only the owner can create, and charges $0.001 per settlement after the first
+1,000 a month, half the margin of a $0.002 call ([economics.md](economics.md)); without the
+key, Base settles through xpay, then Primer. What lists the service, per CDP's documentation
+and the x402 Bazaar spec: a payment for a route that **settles through CDP**, whose payload
+echoes the `bazaar` extension of that route's 402. Every paid REST route here declares one,
+and the x402 SDKs' clients echo it. Each route is listed after its own first such payment,
+asynchronously (CDP says within about 15 minutes); a route nobody paid for through CDP is not
+listed, and settlements through xpay or Primer do not count. Convert, inspect, preview and
+query have been listed since their first CDP-settled payments on 2026-11-27, and
+agentic.market shows what the Bazaar holds. The steps, and how to check the listing, are in
 [deploy/README.md](../deploy/README.md), "List the service in the CDP Bazaar".
 
 ## What we serve (free)
@@ -182,8 +184,8 @@ Facilitators that settle our payments can list the resources in their catalogs, 
 `bazaar` extension in our 402s (input example, input schema, output example). Catalogs
 validate the example against the schema strictly and **silently skip** entries that fail. That
 is why the schemas in `payments/bazaar.py` are self-contained (no `$ref`) and a test validates
-them. Neither xpay nor Primer publishes a catalog today (see "Why settling payments does not
-list us"); Dexter's and PayAI's are at `/discovery/resources`, and CDP's Bazaar lists only
+them. Neither xpay nor Primer publishes a catalog today (see "Which payments list us");
+Dexter's and PayAI's are at `/discovery/resources`, and CDP's Bazaar lists only
 resources settled through CDP.
 
 **CDP Bazaar and agentic.market.** Set up by the owner with a CDP key
