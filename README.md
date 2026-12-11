@@ -250,8 +250,9 @@ The floor is $0.002 because facilitators reject payments below about $0.0011–0
 charge up to about $0.002 per settlement. Below that floor a call is either unsettleable or
 loss-making. See [docs/economics.md](docs/economics.md).
 
-Networks: the hosted service takes USDC on Base mainnet (`eip155:8453`), settled through xpay,
-with Primer as the fallback. The software's own default is testnet (Base Sepolia
+Networks: the hosted service takes USDC on Base mainnet (`eip155:8453`), settled through
+Coinbase's CDP facilitator, with xpay and then Primer as fallbacks. The software's own default
+is testnet (Base Sepolia
 `eip155:84532`, facilitator `https://x402.org/facilitator`): mainnet (Base via xpay or Primer,
 Solana via Dexter) must be switched on explicitly by the operator. See
 [docs/payments.md](docs/payments.md).
