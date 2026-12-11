@@ -72,10 +72,12 @@ from aimart_parquet.api.schemas import (
 from aimart_parquet.artifacts import ArtifactStore, build_store
 from aimart_parquet.config import Settings, get_settings
 from aimart_parquet.demand import (
+    NOT_CHARGED,
     SAVE_INTERVAL_S,
     CapabilityAck,
     CapabilityRequest,
     DemandSignals,
+    payment_outcome,
 )
 from aimart_parquet.engine.models import (
     OUTPUT_FORMAT_DESCRIPTION,
@@ -275,8 +277,20 @@ def _form_check(
     ``content_base64`` is) is refused for anyone. A missing part only for a paid request whose
     whole body was read: an unpaid form without its file is how catalogs replay the advertised
     example to learn the price, so it still gets its 402.
+
+    A paying request it refuses is counted in ``demand`` as not charged, as the payment
+    middleware counts the JSON routes' refusals: this check runs before that middleware.
     """
     forms = _form_routes(app)
+
+    def counted(scope: Scope, peek: FormPeek) -> JSONResponse | None:
+        refused = check(scope, peek)
+        if refused is not None and paying(scope):
+            demand.payment(
+                f"rest:{scope['method']} {scope['path']}",
+                payment_outcome(NOT_CHARGED, "invalid_request"),
+            )
+        return refused
 
     def check(scope: Scope, peek: FormPeek) -> JSONResponse | None:
         if peek.error is not None:
@@ -298,7 +312,7 @@ def _form_check(
             return _invalid_body({"loc": (name,), "msg": "Field required"} for name in missing)
         return None
 
-    return tuple(sorted({path for method, path in forms if method == "POST"})), check
+    return tuple(sorted({path for method, path in forms if method == "POST"})), counted
 
 
 def _body_check(
@@ -499,7 +513,7 @@ def create_app(
     elif payments:
         pay = payments
 
-    gate = pay.mcp_extension(store=store) if pay else None
+    gate = pay.mcp_extension(store=store, demand=demand) if pay else None
     mcp = build_mcp(service, settings, local_mode=False, extensions=[gate] if gate else [])
     if gate is not None:
         gate.check_arguments = argument_checker(mcp, service)
@@ -763,7 +777,7 @@ def create_app(
         from aimart_parquet.payments import carries_payment  # noqa: PLC0415 - loaded with pay
 
         app.middleware("http")(
-            pay.http_middleware(prevalidate=_body_check(app, service), store=store)
+            pay.http_middleware(prevalidate=_body_check(app, service), store=store, demand=demand)
         )
         form_paths, form_check = _form_check(
             app, lambda scope: carries_payment(Request(scope)), demand

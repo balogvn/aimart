@@ -484,7 +484,7 @@ def test_a_file_larger_than_any_this_release_writes_is_refused_unread(
 def test_the_largest_file_this_release_writes_is_well_under_the_cap(tmp_path: Path) -> None:
     # The cap must never refuse a file the service wrote: 200 requests of the longest texts,
     # each character astral (12 bytes in JSON, the most any takes), and every counter full,
-    # over more surfaces than the service names (about 22).
+    # over more surfaces than the service names (about 22), payments included (0.5.0).
     demand = DemandSignals(tmp_path / ".demand")
     wide = "\U0001f600"
     for _ in range(demand_module._RECENT_REQUESTS):
@@ -506,9 +506,22 @@ def test_the_largest_file_this_release_writes_is_well_under_the_cap(tmp_path: Pa
             demand.refused_value("rest:POST /v1/convert", field, f"{i:04}" + "v" * 16)
     for i in range(MAX_KEYS):
         demand.unsupported_format(f"file.{i:04}abcdef")
+    # What became of paid calls: every outcome a route or tool keeps, each reason as long as a
+    # code can be (96 characters in words of 16), on more surfaces than take a payment (13 with
+    # the quantum tier: 7 REST routes and 6 tools).
+    letters = str.maketrans("0123456789", "ghijklmnop")
+    for surface in range(15):
+        for i in range(demand_module.MAX_OUTCOMES):
+            first = f"{i:04}".translate(letters) + "z" * 12
+            reason = "_".join([first, *["z" * 16] * 4, "z" * 11])
+            assert demand_module.payment_reason(reason) == reason
+            demand.payment(
+                f"rest:POST /v1/surface{surface:02}",
+                demand_module.payment_outcome(demand_module.SETTLE_FAILED, reason),
+            )
     demand.flush()
     size = (tmp_path / ".demand" / STATE_FILE).stat().st_size
-    assert 4_000_000 < size < demand_module.MAX_STATE_BYTES / 3, size
+    assert 4_900_000 < size < demand_module.MAX_STATE_BYTES / 3, size
 
 
 def test_a_counter_over_its_cap_on_disk_is_rewritten_capped(

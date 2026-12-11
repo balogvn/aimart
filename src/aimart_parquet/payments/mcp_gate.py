@@ -30,15 +30,27 @@ from x402 import parse_payment_payload
 from x402.schemas import PaymentPayload
 
 from aimart_parquet.artifacts import discard_withheld, outputs_of
+from aimart_parquet.demand import (
+    INTERRUPTED,
+    NOT_CHARGED,
+    QUOTED,
+    REFUSED,
+    SETTLE_FAILED,
+    SETTLED,
+    UNAVAILABLE,
+    payment_outcome,
+)
 from aimart_parquet.errors import AimartError
 from aimart_parquet.payments.pricing import active_operations
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from x402 import x402ResourceServer
     from x402.schemas import PaymentRequirements, ResourceInfo, SettleResponse
 
     from aimart_parquet.artifacts import ArtifactStore
+    from aimart_parquet.demand import DemandSignals
     from aimart_parquet.payments import Payments
 
 log = logging.getLogger("aimart.payments.mcp")
@@ -70,13 +82,31 @@ def _result(body: dict[str, Any]) -> CallToolResult:
     )
 
 
+def _failure_code(result: object) -> str:
+    """The code of a tool's error result ('invalid_input', as ``AimartError.to_dict`` writes
+    it), else 'tool_error': the SDK's own errors are text alone."""
+    body = getattr(result, "structured_content", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) else "tool_error"
+
+
 class X402McpGate(Extension):
     identifier = "io.github.balogvn/x402"
 
-    def __init__(self, payments: Payments, *, store: ArtifactStore | None = None) -> None:
+    def __init__(
+        self,
+        payments: Payments,
+        *,
+        store: ArtifactStore | None = None,
+        demand: DemandSignals | None = None,
+    ) -> None:
         super().__init__()
         self.payments = payments
         self._store = store  # commits a settled call's outputs, deletes a withheld call's
+        # Counts what became of each paid tool call (demand.py, ``payment``): an MCP refusal is
+        # logged as "/mcp 200" like any other answer, so nothing else records it.
+        self._demand = demand
         # Set once the server's tools exist (mcp.server.argument_checker): the SDK validates
         # arguments only after this gate has quoted and verified, so a call that could never
         # run was asked to pay first. Returns the error result to send, or None to go on.
@@ -85,6 +115,11 @@ class X402McpGate(Extension):
     def _withhold(self, produced: list[str], reason: str) -> None:
         if self._store is not None and produced:
             discard_withheld(self._store, list(produced), reason=reason)
+
+    def _count(self, tool: str, outcome: str, reason: object = None) -> None:
+        """Count what became of a paid call (``demand.payment_outcome``); never raises."""
+        if self._demand is not None:
+            self._demand.payment(f"mcp:{tool}", payment_outcome(outcome, reason))
 
     def settings(self) -> dict[str, Any]:
         prices: dict[str, str] = {}
@@ -104,40 +139,34 @@ class X402McpGate(Extension):
         )
         return _result(pr.model_dump(by_alias=True, exclude_none=True))
 
-    async def intercept_tool_call(self, params: Any, ctx: Any, call_next: Any) -> Any:
-        op = self.payments.tool_operation(params.name)
-        if op is None:
-            return await call_next(ctx)
-        raw = (params.meta or {}).get(PAYMENT_META_KEY)
-        # A call with no arguments and no payment is a price probe: it gets the quote, as the
-        # REST API quotes an empty body. Anything else is validated before it is quoted.
-        if self.check_arguments is not None and (raw is not None or params.arguments):
-            refused = self.check_arguments(params.name, params.arguments or {})
-            if refused is not None:
-                return refused
-        try:
-            reqs, resource = await self.payments.mcp_requirements(op, paying=raw is not None)
-        except Exception as exc:  # any facilitator failure: nothing can be quoted
-            # It escaped the SDK's tool handling as a JSON-RPC -32603, with no code or hint,
-            # where REST answers the same outage with a typed 503 that says "not charged".
-            if not isinstance(exc, PaymentsUnavailable):  # that one is already logged
-                log.exception("facilitator initialization failed", extra={"tool": params.name})
-            return _result(payments_unavailable().to_dict())
-        if raw is None:
-            return await self._payment_required(reqs, resource, "Payment required")
+    async def _verified(
+        self,
+        server: x402ResourceServer,
+        tool: str,
+        raw: Any,
+        reqs: list[PaymentRequirements],
+        resource: ResourceInfo,
+    ) -> tuple[PaymentPayload, PaymentRequirements] | CallToolResult:
+        """The payment a paying call sent, verified by ``server``, with the requirement it
+        matched; else the PaymentRequired result that refuses it, counted with its reason.
+
+        ``server`` is the one that settles it too: a re-initialization during the verify
+        replaces ``payments.server``, and a payment is settled only by its verifier."""
         try:
             payload = parse_payment_payload(raw)
         except Exception as exc:  # noqa: BLE001 - malformed client input of any shape
+            self._count(tool, REFUSED, "unreadable_payment")
             return await self._payment_required(reqs, resource, f"Invalid payment payload: {exc}")
         if not isinstance(payload, PaymentPayload):
+            self._count(tool, REFUSED, "x402_v1")
             return await self._payment_required(
                 reqs,
                 resource,
                 "x402 v1 payment payloads are not accepted over MCP; send x402Version 2.",
             )
-        server = self.payments.server
         matched = server.find_matching_requirements(reqs, payload)
         if matched is None:
+            self._count(tool, REFUSED, "no_matching_requirement")
             return await self._payment_required(
                 reqs,
                 resource,
@@ -146,41 +175,85 @@ class X402McpGate(Extension):
         try:
             verified = await server.verify_payment(payload, matched)
         except Exception as exc:  # noqa: BLE001 - any facilitator failure means "not paid"
-            log.warning("verify failed", extra={"tool": params.name, "error": str(exc)})
+            log.warning("verify failed", extra={"tool": tool, "error": str(exc)})
+            self._count(tool, REFUSED, "verify_error")
             return await self._payment_required(
                 reqs, resource, f"Payment verification failed: {exc}"
             )
         if not verified.is_valid:
+            self._count(tool, REFUSED, verified.invalid_reason)
             return await self._payment_required(
                 reqs, resource, f"Payment invalid: {verified.invalid_reason or 'unknown reason'}"
             )
+        return payload, matched
+
+    async def intercept_tool_call(self, params: Any, ctx: Any, call_next: Any) -> Any:
+        op = self.payments.tool_operation(params.name)
+        if op is None:
+            return await call_next(ctx)
+        raw = (params.meta or {}).get(PAYMENT_META_KEY)
+        # A call with no arguments and no payment is a price probe: it gets the quote, as the
+        # REST API quotes an empty body. Anything else is validated before it is quoted.
+        tool = params.name
+        if self.check_arguments is not None and (raw is not None or params.arguments):
+            refused = self.check_arguments(tool, params.arguments or {})
+            if refused is not None:
+                # An unpaid one was never quoted: the refusal is counted where it is decided.
+                if raw is not None:
+                    self._count(tool, NOT_CHARGED, "invalid_request")
+                return refused
+        try:
+            reqs, resource = await self.payments.mcp_requirements(op, paying=raw is not None)
+        except Exception as exc:  # any facilitator failure: nothing can be quoted
+            # It escaped the SDK's tool handling as a JSON-RPC -32603, with no code or hint,
+            # where REST answers the same outage with a typed 503 that says "not charged".
+            if not isinstance(exc, PaymentsUnavailable):  # that one is already logged
+                log.exception("facilitator initialization failed", extra={"tool": tool})
+            self._count(tool, UNAVAILABLE)
+            return _result(payments_unavailable().to_dict())
+        if raw is None:
+            self._count(tool, QUOTED)
+            return await self._payment_required(reqs, resource, "Payment required")
+        server = self.payments.server  # matches, verifies and settles: one server
+        checked = await self._verified(server, tool, raw, reqs, resource)
+        if isinstance(checked, CallToolResult):
+            return checked  # refused: nothing was run, nothing charged
+        payload, matched = checked
 
         with outputs_of(self._store) as produced:
             try:
                 result = await call_next(ctx)
                 if not isinstance(result, CallToolResult) or result.is_error:
                     self._withhold(produced, "tool_failed")
+                    self._count(tool, NOT_CHARGED, _failure_code(result))
                     return result  # failed work is never settled
 
                 try:
                     settled = await server.settle_payment(payload, matched)
                 except Exception as exc:
-                    log.exception("settle raised", extra={"tool": params.name})
+                    log.exception("settle raised", extra={"tool": tool})
                     self._withhold(produced, "settle_failed")
+                    self._count(tool, SETTLE_FAILED, "settle_error")
                     return self._settle_failed(reqs, resource, matched.network, str(exc))
-            except BaseException:
+            except BaseException as exc:
                 # A crash, or a cancellation (the client went away) in the tool or in the
                 # settlement: no result goes out, so nobody holds the output's id. A cancelled
                 # settle is no Exception and used to leave it provisional until its TTL.
                 self._withhold(produced, "tool_raised")
+                if isinstance(exc, Exception):  # a settle's own is answered above: not settled
+                    self._count(tool, NOT_CHARGED, "internal_error")
+                else:
+                    self._count(tool, INTERRUPTED)
                 raise
             if not settled.success:
                 self._withhold(produced, "settle_failed")
+                self._count(tool, SETTLE_FAILED, settled.error_reason)
                 return self._settle_failed(
                     reqs, resource, matched.network, settled.error_reason or "unknown", settled
                 )
             if self._store is not None and produced:
                 self._store.commit(produced)
+            self._count(tool, SETTLED)
         log.info(
             "payment settled",
             extra={

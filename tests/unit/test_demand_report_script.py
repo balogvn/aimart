@@ -43,6 +43,7 @@ CANNED: dict[str, Any] = {
     "kept_across_restarts": True,
     "request_retention_days": 30,
     "key_limit": 500,
+    "outcome_limit": 100,
     "unsupported_formats": {".html": 1, ".pptx": 3, ".geojson": 3},
     "unknown_arguments": {
         "query:POST /v1/convert": {"output_format": 2},
@@ -53,6 +54,22 @@ CANNED: dict[str, Any] = {
         "output_format": {"xml": 3, "pdf": 4, "csv (case)": 2},
     },
     "output_formats": {"csv": 3, "parquet": 9},
+    "payments": {
+        "mcp:convert_to_parquet": {"quoted": 2, "settled": 1},
+        "rest:POST /v1/convert": {
+            "quoted": 40,
+            "refused: insufficient_funds": 6,
+            "refused: invalid_exact_evm_payload_signature": 1,
+            "not charged: http_404": 2,
+            "settle failed: settlement_pending": 1,
+            "settled": 5,
+            "unavailable": 1,
+            "interrupted": 1,
+            "refused: (other)": 1,
+            "not charged: http_499": 1,
+            "not charged: internal_error": 1,
+        },
+    },
     "capability_requests_total": 3,
     "capability_requests_recent": [
         {
@@ -162,10 +179,36 @@ def test_the_summary_is_sorted_plain_english(script: Any) -> None:
     assert "\u009b" not in text
 
 
+def test_the_summary_says_what_became_of_paid_calls(script: Any) -> None:
+    text = script.summary(CANNED, BASE)
+    paid = text.split("Calls to paid features, by what became of them")[1].split("\n\n")[0]
+    assert paid.index("REST POST /v1/convert") < paid.index("MCP tool convert_to_parquet")
+    rest = paid.split("REST POST /v1/convert")[1].split("MCP tool")[0].splitlines()
+    assert [line.strip() for line in rest if line.strip()] == [  # most first, then by code
+        "40  asked the price, sent no payment",
+        "6  payment refused: insufficient_funds (the wallet had too little USDC)",
+        "5  paid",
+        "2  the call failed: not charged: http_404 (answered HTTP 404)",
+        "1  cut short mid-call, as when the caller goes away: result withheld",
+        "1  the call failed: not charged: http_499 (the caller went away before its answer)",
+        "1  the call failed: not charged: internal_error (a crash in the service)",
+        "1  payment refused: (other)",
+        "1  payment refused: invalid_exact_evm_payload_signature",
+        "1  the work ran, its payment failed: result withheld: settlement_pending "
+        "(sent but not confirmed: look the transaction up)",
+        "1  no payment service answered: not charged",
+    ]
+    assert "1  paid" in paid.split("MCP tool convert_to_parquet")[1]
+    assert (
+        '"(other)" counts names, values or payment reasons too long or too unusual to keep, and '
+        "any past the first 500 of a list (100 for a paid feature's outcomes)."
+    ) in text
+
+
 def test_a_report_from_an_older_server_says_what_it_lacks(script: Any) -> None:
     old = {"since": 1764547200, "unsupported_formats": {}, "capability_requests_total": 0}
     text = script.summary(old, BASE)
-    assert text.count("(this server's version does not report these yet)") == 3
+    assert text.count("(this server's version does not report these yet)") == 4
     assert "nothing yet" in text
 
 

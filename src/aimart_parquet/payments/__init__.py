@@ -15,9 +15,11 @@ The server holds no private key. A facilitator submits the transfer and pays the
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import time
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -37,6 +39,16 @@ from x402.server_base import is_retryable_settlement_pending
 
 from aimart_parquet.artifacts import discard_withheld, outputs_of
 from aimart_parquet.config import PAYMENT_WINDOW_S, SETTLE_MARGIN_S, NetworkMode, Settings
+from aimart_parquet.demand import (
+    INTERRUPTED,
+    NOT_CHARGED,
+    QUOTED,
+    REFUSED,
+    SETTLE_FAILED,
+    SETTLED,
+    UNAVAILABLE,
+    payment_outcome,
+)
 from aimart_parquet.errors import AimartError
 from aimart_parquet.payments import cdp
 from aimart_parquet.payments.bazaar import EXAMPLES, example_output
@@ -49,13 +61,14 @@ from aimart_parquet.payments.pricing import Operation, active_operations, usd_to
 from aimart_parquet.payments.settle import TEXT_LIMIT, LenientSettleClient
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from fastapi import Request, Response
     from x402 import FacilitatorClient, SettleResponse, SupportedResponse, VerifyResponse
     from x402.schemas import PaymentPayload, PaymentRequirements
 
     from aimart_parquet.artifacts import ArtifactStore
+    from aimart_parquet.demand import DemandSignals
 
 log = logging.getLogger("aimart.payments")
 
@@ -132,6 +145,110 @@ TAGS = ["data", "parquet", "etl", "csv", "mcp"]  # <= 5 tags
 
 def carries_payment(request: Request) -> bool:
     return any(request.headers.get(name) for name in PAYMENT_HEADERS)
+
+
+# What the SDK's 402 says (x402/http/x402_http_server_base.py) when it read no payment from the
+# request, and when the payment matched none of the quoted requirements.
+_NO_PAYMENT = "Payment required"
+_NO_MATCH = "No matching payment requirements"
+# A paid REST request's facilitator failures: ``_Answered`` adds "verify_error" or
+# "settle_error" when a verify or a settle raised (no answer, a 5xx, a body that is no answer).
+# The SDK passes the exception's own words on as the payment's reason ('All connection attempts
+# failed'), which would read as a refusal of the payment, not the facilitator's failure.
+_FAILED: ContextVar[list[str] | None] = ContextVar("aimart_facilitator_failed", default=None)
+
+
+def _note_failure(code: str) -> None:
+    noted = _FAILED.get()
+    if noted is not None:
+        noted.append(code)
+
+
+def _header_json(value: str | None) -> dict[str, Any] | None:
+    """A base64 JSON header (PAYMENT-REQUIRED, PAYMENT-RESPONSE) as an object, or None."""
+    if not value:
+        return None
+    try:
+        data = json.loads(base64.b64decode(value))
+    except (ValueError, RecursionError):  # not base64, not UTF-8, not JSON, nested too deep
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def rest_payment_outcome(
+    request: Request, response: Response, failed: Sequence[str] = ()
+) -> str | None:
+    """What became of a request to a paid REST route, as the demand report counts it
+    (``demand.payment_outcome``), read from what the SDK answered it; ``failed`` is what
+    ``_Answered`` noted while it ran.
+
+    None when it is no payment event: an unpaid request answered other than with a quote. A
+    paying client's first, unpaid request is a quote of its own.
+    """
+    paying = carries_payment(request)
+    receipt = _header_json(response.headers.get("payment-response"))
+    if receipt is not None:  # a settlement was asked for: the receipt says how it went
+        if receipt.get("success") is True:
+            return SETTLED
+        if "settle_error" in failed:
+            return payment_outcome(SETTLE_FAILED, "settle_error")
+        return payment_outcome(SETTLE_FAILED, receipt.get("errorReason"))
+    if response.status_code == 402:
+        if not paying:
+            return QUOTED
+        if "verify_error" in failed:
+            return payment_outcome(REFUSED, "verify_error")
+        required = _header_json(response.headers.get("payment-required")) or {}
+        return payment_outcome(REFUSED, _refusal(request, required.get("error")))
+    if not paying:
+        return None
+    sent = _header_json(request.headers.get(PAYMENT_HEADERS[0])) or {}
+    if response.status_code == 500 and sent.get("x402Version") == 1:
+        # The SDK reads a v1 payload sent as PAYMENT-SIGNATURE, then fails on it before any
+        # verify (its 500): refused as MCP refuses it, not a call that failed.
+        return payment_outcome(REFUSED, "x402_v1")
+    # Verified or not, the call failed before a settlement: nothing was charged.
+    return payment_outcome(NOT_CHARGED, f"http_{response.status_code}")
+
+
+def _refusal(request: Request, error: object) -> object:
+    """Why the SDK refused the payment a request carried, from its 402's ``error``: the
+    facilitator's reason as it came, or the SDK's own refusal named as a code."""
+    if error == _NO_PAYMENT:  # it read none: v1's X-PAYMENT alone, or a v2 one it cannot parse
+        if request.headers.get(PAYMENT_HEADERS[0]):
+            return "unreadable_payment"
+        return "x402_v1_header"
+    if error == _NO_MATCH:
+        return "no_matching_requirement"
+    return error
+
+
+def _raised_outcome(exc: BaseException) -> str:
+    """What became of a paid REST request whose handling raised ``exc``.
+
+    An Exception came from the route: the SDK settles only after it, and turns any Exception
+    while settling into its own answer, so nothing was settled. A cancellation (the caller
+    left) can come during the settlement: whether one had begun is not known here.
+    """
+    if isinstance(exc, Exception):
+        return payment_outcome(NOT_CHARGED, "internal_error")
+    return INTERRUPTED
+
+
+def _count_payment(
+    demand: DemandSignals | None, request: Request, outcome: Callable[[], str | None]
+) -> None:
+    """Count in ``demand`` what became of a request to a paid route (``outcome()``, a
+    ``payment_outcome`` key or None). Never raises: a failure is logged by its type alone."""
+    if demand is None:
+        return
+    try:
+        key = outcome()
+    except Exception as exc:  # noqa: BLE001 - counting must never change a response
+        log.warning("payment outcome not counted", extra={"error": type(exc).__name__})
+        return
+    if key is not None:
+        demand.payment(f"rest:{request.method} {request.url.path}", key)
 
 
 def facilitator_urls(settings: Settings) -> list[str]:
@@ -275,6 +392,15 @@ class _Answered:
     async def verify(
         self, payload: PaymentPayload, requirements: PaymentRequirements
     ) -> VerifyResponse:
+        try:
+            return await self._verify(payload, requirements)
+        except Exception:
+            _note_failure("verify_error")
+            raise
+
+    async def _verify(
+        self, payload: PaymentPayload, requirements: PaymentRequirements
+    ) -> VerifyResponse:
         network = getattr(requirements, "network", None)
         after = next((a for a in self.behind if network and a.offers(network)), None)
         if after is None or self.failover.usable(self.client):
@@ -381,6 +507,7 @@ class _Answered:
             self.failover.forget(payload)
             self._rest_after_failed_settle(client, requirements, type(exc).__name__)
             if pending is None:
+                _note_failure("settle_error")
                 raise
             return self._still_pending(pending, url, f"an error ({type(exc).__name__})")
         if pending is None and is_retryable_settlement_pending(settled):
@@ -806,6 +933,7 @@ class Payments:
         *,
         prevalidate: Callable[[Request, bool], Awaitable[Response | None]] | None = None,
         store: ArtifactStore | None = None,
+        demand: DemandSignals | None = None,
     ) -> Callable[[Request, Callable[[Request], Awaitable[Response]]], Awaitable[Response]]:
         """The SDK middleware, built once, behind our lazy initialization.
 
@@ -828,6 +956,11 @@ class Payments:
         (its own timeout, or the front end's 504 at Cloud Run's request timeout) was charged
         for a response it never received. A disconnect during the settlement itself still
         settles; the request timeout is the payment window, past which nothing can.
+
+        What became of each request to a paid route is counted in ``demand``
+        (``rest_payment_outcome``): quoted, refused and why, not charged, settled. Before, a
+        refused payment was a 402 like any quote, in the logs and everywhere else. Counting
+        never changes the response, and a failure to count is logged by its type alone.
         """
         # Built here too, before any facilitator has answered: a route the SDK refuses must
         # stop the app from starting, not the first paid request.
@@ -845,12 +978,18 @@ class Payments:
             nonlocal inner, inner_server
             if (request.method, request.url.path) not in paid:
                 return await inner(request, call_next)
+            paying = carries_payment(request)
             if prevalidate is not None:
-                rejected = await prevalidate(request, carries_payment(request))
+                rejected = await prevalidate(request, paying)
                 if rejected is not None:
+                    # An unpaid one was never quoted: the refusal is counted where it is decided.
+                    if paying:
+                        _count_payment(
+                            demand, request, lambda: payment_outcome(NOT_CHARGED, "invalid_request")
+                        )
                     return rejected
             try:
-                await self.ensure_initialized(paying=carries_payment(request))
+                await self.ensure_initialized(paying=paying)
                 if inner_server is not self.server:
                     inner_server = self.server
                     inner = payment_middleware(
@@ -859,6 +998,7 @@ class Payments:
             except Exception as exc:
                 if not isinstance(exc, PaymentsUnavailable):  # that one is already logged
                     log.exception("facilitator initialization failed")
+                _count_payment(demand, request, lambda: UNAVAILABLE)
                 unavailable = payments_unavailable()
                 return JSONResponse(unavailable.to_dict(), status_code=unavailable.http_status)
 
@@ -873,16 +1013,24 @@ class Payments:
                     return JSONResponse(gone.to_dict(), status_code=gone.http_status)
                 return response
 
+            failed: list[str] = []
+            noting = _FAILED.set(failed)
             with outputs_of(store) as produced:
                 try:
                     response = await inner(request, served)
-                except BaseException:
+                except BaseException as exc:
                     withhold(produced, "handler_raised")
+                    if paying:
+                        outcome = _raised_outcome(exc)
+                        _count_payment(demand, request, lambda: outcome)
                     raise
+                finally:
+                    _FAILED.reset(noting)
             if response.status_code >= 400:
                 withhold(produced, f"http_{response.status_code}")
             elif store is not None and produced:
                 store.commit(produced)
+            _count_payment(demand, request, lambda: rest_payment_outcome(request, response, failed))
             return response
 
         return middleware
@@ -914,8 +1062,10 @@ class Payments:
         )
         return reqs, resource
 
-    def mcp_extension(self, *, store: ArtifactStore | None = None) -> X402McpGate:
-        return X402McpGate(self, store=store)
+    def mcp_extension(
+        self, *, store: ArtifactStore | None = None, demand: DemandSignals | None = None
+    ) -> X402McpGate:
+        return X402McpGate(self, store=store, demand=demand)
 
     def tool_operation(self, tool: str) -> Operation | None:
         """The paid operation behind an MCP tool, if this deployment serves it."""
