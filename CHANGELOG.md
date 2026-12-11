@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.3](https://github.com/balogvn/aimart/compare/v0.4.2...v0.4.3) (2026-12-11)
+
+
+### Documentation
+
+* say the hosted service settles through CDP first, then xpay, then Primer ([2516d80](https://github.com/balogvn/aimart/commit/2516d80b6c04aa9eb8e7f757aa6c3dceb32ac5a9))
+* say the hosted service settles through CDP first, then xpay, then Primer ([ec891e3](https://github.com/balogvn/aimart/commit/ec891e39363f20cc445a350ac238a6be3527f49f))
+
 ## [0.4.2](https://github.com/balogvn/aimart/compare/v0.4.1...v0.4.2) (2026-12-07)
 
 
