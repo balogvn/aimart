@@ -180,6 +180,20 @@ def decode_b64_json(value: str) -> dict[str, Any]:
     return decoded
 
 
+def jwt_shaped(header: dict[str, Any], claims: dict[str, Any], signature: str) -> str:
+    """A JWT's shape (base64url header, claims and signature), put together as the test runs.
+
+    Written out in a test file, one reads to a secret scanner (gitleaks, GitGuardian) as a
+    token that leaked, though none of the tests' is real: so none is written out.
+    """
+    parts = (
+        json.dumps(header, separators=(",", ":")),
+        json.dumps(claims, separators=(",", ":")),
+        signature,
+    )
+    return ".".join(base64.urlsafe_b64encode(p.encode()).rstrip(b"=").decode() for p in parts)
+
+
 def payment_required(response: httpx.Response) -> dict[str, Any]:
     assert response.status_code == 402, response.text
     header = response.headers.get("payment-required")

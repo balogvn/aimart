@@ -44,11 +44,12 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from pydantic import ValidationError
 from x402.http import FacilitatorConfig
 from x402.http.facilitator_client import _attach_extension_responses, _parse_facilitator_response
-from x402.http.facilitator_client_base import AuthHeaders
+from x402.http.facilitator_client_base import AuthHeaders, FacilitatorResponseError
 from x402.schemas import VerifyResponse
 
 from aimart_parquet.config import NetworkMode
 from aimart_parquet.payments.settle import LenientSettleClient
+from aimart_parquet.redact import keep_out
 
 if TYPE_CHECKING:
     from x402 import SupportedResponse
@@ -195,6 +196,9 @@ class CdpAuth:
 
     def __init__(self, key_id: str, key: PrivateKey, base_url: str = CDP_FACILITATOR_URL) -> None:
         self._key_id = key_id
+        # Out of whatever a facilitator says, if CDP ever names it: whole, and each UUID in an
+        # organizations/<uuid>/apiKeys/<uuid> ID (aimart_parquet/redact.py).
+        keep_out(key_id, *key_id.split("/"))
         self._key = key
         self._base = base_url.rstrip("/")
 
@@ -267,7 +271,14 @@ class CdpFacilitatorClient(LenientSettleClient):
             # The status only: Payments logs the exception's type, never this message.
             msg = f"Facilitator verify failed ({response.status_code})"
             raise ValueError(msg)
-        verified = _parse_facilitator_response(response, VerifyResponse, "verify")
+        try:
+            verified = _parse_facilitator_response(response, VerifyResponse, "verify")
+        except FacilitatorResponseError:
+            # The status only, as for any other status: the SDK's message quotes the body, cut
+            # at 200 characters inside the SDK, before redact could see a key ID it names whole
+            # (review 2026-12-13). Its type stays the SDK's: the owner's line names only that.
+            msg = "Facilitator verify failed (200: an answer it could not read)"
+            raise FacilitatorResponseError(msg) from None
         if _cdp_failure(verified):
             msg = "Facilitator verify failed (200: it reported its own failure)"
             raise ValueError(msg)

@@ -8,6 +8,8 @@ Defaults every test gets, and why:
   coverage; a handful of tests exercise the forkserver child for real.
 * The app factory's logging setup is neutralised: it replaces the root logger's handlers,
   which would detach pytest's log capture from every later test.
+* Nothing kept out of text (``aimart_parquet/redact.py``): a CDP key ID one test registers
+  lasts for the process, as in the service, and would be taken out of the next test's output.
 """
 
 from __future__ import annotations
@@ -47,6 +49,14 @@ def _hermetic_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     except ImportError:  # the app layer is mid-edit: engine tests must still run
         return
     monkeypatch.setattr(app_module, "configure_logging", lambda *a, **k: None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _nothing_kept_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aimart_parquet import redact
+
+    monkeypatch.setattr(redact._KeptOut, "values", frozenset())
+    monkeypatch.setattr(redact._KeptOut, "pattern", None)
 
 
 @pytest.fixture

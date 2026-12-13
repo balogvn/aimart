@@ -52,6 +52,8 @@ from x402.http import HTTPFacilitatorClient
 # ``unit/test_fix_settle_reading.py`` fails when an upgrade renames any of them.
 from x402.http.facilitator_client import _attach_extension_responses
 
+from aimart_parquet.redact import redact
+
 if TYPE_CHECKING:
     import httpx
     from x402.schemas import PaymentPayload, PaymentRequirements
@@ -91,11 +93,15 @@ _BOOL = TypeAdapter(bool)
 
 
 def _text(value: Any) -> str | None:
-    """A JSON value as one line of text; None for null, false, zero and anything empty."""
+    """A JSON value as one line of text; None for null, false, zero and anything empty.
+
+    Without credentials (aimart_parquet/redact.py), taken out before the cap so that none is
+    cut into a piece the pattern no longer knows: a payer is told this text.
+    """
     if not value:
         return None
     text = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
-    return " ".join(text.split())[:TEXT_LIMIT] or None
+    return redact(" ".join(text.split()))[:TEXT_LIMIT] or None
 
 
 def _string(value: Any) -> str | None:
@@ -297,7 +303,7 @@ def _stated_refusal(response: httpx.Response, network: str) -> SettleResponse | 
         success=False,
         error_reason=refused.error_reason,  # capped by the reading, as the message is
         error_message=refused.error_message,
-        payer=(refused.payer or "")[:TEXT_LIMIT] or None,
+        payer=_text(refused.payer),  # redacted, then cut
         transaction=refused.transaction[:TEXT_LIMIT],
         network=network,  # the quoted one: the refusal is of this payment
     )
@@ -331,7 +337,7 @@ class LenientSettleClient(HTTPFacilitatorClient):
                     "facilitator refused to settle",
                     extra={"facilitator": self.url, "status": status},
                 )
-                excerpt = " ".join(response.text.split())[:TEXT_LIMIT]
+                excerpt = redact(" ".join(response.text.split()))[:TEXT_LIMIT]
                 msg = f"Facilitator settle failed ({status}): {excerpt}"
                 raise ValueError(msg)
             # The refusal it states (CDP's every rejection): a returned refusal, so the SDK
@@ -366,7 +372,7 @@ class LenientSettleClient(HTTPFacilitatorClient):
                     "facilitator": self.url,
                     "status": status,
                     "transaction": settled.transaction[:TEXT_LIMIT],
-                    "reason": (settled.error_reason or "")[:TEXT_LIMIT],
+                    "reason": _text(settled.error_reason) or "",  # redacted, then cut
                 },
             )
             settled = settled.model_copy(update={"error_reason": None, "error_message": None})

@@ -197,6 +197,8 @@ source_paths = ["src/aimart_parquet/"]
 # Money and security paths: a surviving mutant here is a bug the suite cannot see.
 only_mutate = [
   "src/aimart_parquet/payments/*",
+  "src/aimart_parquet/redact.py",
+  "src/aimart_parquet/logs.py",
   "src/aimart_parquet/sources.py",
   "src/aimart_parquet/engine/safety.py",
   "src/aimart_parquet/engine/tabular.py",
