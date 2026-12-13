@@ -21,6 +21,7 @@ import httpx
 from x402 import SettleResponse, SupportedKind, SupportedResponse, VerifyResponse
 
 if TYPE_CHECKING:
+    import logging
     from collections.abc import AsyncIterator, Iterable, Sequence
     from pathlib import Path
 
@@ -495,3 +496,48 @@ def survey_file(path: Path, fmt: str) -> Path:
     else:  # pragma: no cover - test bug
         raise ValueError(fmt)
     return path
+
+
+# ---------------------------------------------------------------------------------- privacy
+# What logging itself sets on every record: the time, the process, thread and task, and where the
+# call is in the code. None of it comes from a request, and its digits can hold a short detail by
+# chance (a record made at 1797143563.123418 holds "1234"; a long run names a task Task-1234), so
+# the privacy checks leave it out. Everything else on a record is searched, extras included.
+LOGGING_OWN = frozenset(
+    {
+        "created",
+        "msecs",
+        "relativeCreated",
+        "thread",
+        "threadName",
+        "process",
+        "processName",
+        "taskName",
+        "lineno",
+        "levelno",
+        "pathname",
+        "filename",
+        "module",
+        "funcName",
+    }
+)
+
+
+def readable(value: object) -> str:
+    """``value`` as JSON with its text as written. json's default writes "ë" as "\\u00eb", so a
+    search for caller data that holds it would never match, and its check could never fail."""
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def logged_text(records: Iterable[logging.LogRecord]) -> str:
+    """What a handler could write out from ``records``, one line each: the message and every other
+    field, extras included, but not logging's own times, ids and code places (LOGGING_OWN)."""
+    return "\n".join(
+        readable(
+            {
+                **{k: v for k, v in vars(r).items() if k not in LOGGING_OWN},
+                "message": r.getMessage(),
+            }
+        )
+        for r in records
+    )

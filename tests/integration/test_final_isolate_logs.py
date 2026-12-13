@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+import aimart_testkit as kit
 from aimart_parquet import errors
 from aimart_parquet.api.discovery import retention_policy
 from aimart_parquet.engine import isolate
@@ -40,8 +41,10 @@ def test_the_logged_record_carries_no_exception_message(caplog: pytest.LogCaptur
     record = records[0]
     assert record.levelno == logging.ERROR
     assert record.exc_info is None  # a formatter would print the message from exc_info
-    # Every attribute a handler or a JSON formatter could write out, extras included.
-    for value in [record.getMessage(), *map(repr, vars(record).values())]:
+    # Every attribute a handler or a JSON formatter could write out, extras included, but not
+    # logging's own times and ids (kit.LOGGING_OWN), whose digits can hold "4242" by chance.
+    fields = [repr(v) for k, v in vars(record).items() if k not in kit.LOGGING_OWN]
+    for value in [record.getMessage(), *fields]:
         assert "Zoë" not in value
         assert "4242" not in value
     text = record.getMessage()

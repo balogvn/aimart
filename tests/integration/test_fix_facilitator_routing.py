@@ -168,7 +168,7 @@ async def test_a_facilitator_silent_for_too_long_is_dropped_and_returns_when_it_
     assert route(payments) is later
     (dropped,) = warnings(caplog, "facilitator dropped")
     assert dropped.facilitator == "https://serving.example"  # type: ignore[attr-defined]
-    assert "cloudflare" not in caplog.text
+    assert "cloudflare" not in kit.logged_text(caplog.records)
 
     serving.supported_error = None
     clock.now += ROUND

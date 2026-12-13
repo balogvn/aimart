@@ -106,8 +106,9 @@ async def test_a_facilitator_that_fails_supported_is_skipped_and_the_next_one_se
     (warning,) = skips(caplog)
     assert warning.facilitator == "https://dead.example"  # type: ignore[attr-defined]
     assert warning.error == type(failure).__name__  # type: ignore[attr-defined]
-    assert "DOCTYPE" not in caplog.text
-    assert "cloudflare" not in caplog.text
+    logged = kit.logged_text(caplog.records)  # every field, as the JSON log writes them
+    assert "DOCTYPE" not in logged
+    assert "cloudflare" not in logged
 
 
 async def test_facilitators_serve_in_the_configured_order(settings: Settings) -> None:

@@ -59,7 +59,9 @@ async def test_rest_unexpected_exception_is_a_typed_500_never_settled(
     [record] = [rec for rec in caplog.records if rec.getMessage() == "internal error"]
     assert record.error_type == "RuntimeError"  # type: ignore[attr-defined]
     assert any("_crash" in frame for frame in record.frames)  # type: ignore[attr-defined]
-    assert "4111" not in caplog.text  # the exception's text can quote data: never logged
+    # The exception's text can quote data: never logged, in the message or any field. Not a bare
+    # "4111": the frames field holds line numbers, and one could hold it by chance.
+    assert "4111-1111" not in kit.logged_text(caplog.records)
 
 
 async def test_rest_crash_after_storing_an_output_deletes_it(
@@ -109,4 +111,4 @@ async def test_mcp_unexpected_exception_is_a_typed_error_never_settled(
     assert "x402/payment-response" not in (result.meta or {})
     assert len(facilitator.verified) == 1
     assert facilitator.settled == []
-    assert "4111" not in caplog.text
+    assert "4111-1111" not in kit.logged_text(caplog.records)

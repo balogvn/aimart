@@ -11,13 +11,13 @@ Every value here is synthetic: demand data holds agents' own words.
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic import ValidationError
 
+import aimart_testkit as kit
 from aimart_parquet import demand as demand_module
 from aimart_parquet.api.schemas import ConvertBody, PreviewBody, QueryBody
 from aimart_parquet.demand import (
@@ -49,11 +49,7 @@ def refusal(model: type[BaseModel], body: dict[str, Any]) -> ValidationError:
 
 def logged(caplog: pytest.LogCaptureFixture) -> str:
     """Every demand log line, message and fields, as one text to search."""
-    return "\n".join(
-        json.dumps({**r.__dict__, "msg": r.getMessage()}, default=str)
-        for r in caplog.records
-        if r.name == "aimart.demand"
-    )
+    return kit.logged_text(r for r in caplog.records if r.name == "aimart.demand")
 
 
 @pytest.mark.parametrize(
@@ -154,7 +150,7 @@ def test_a_refused_body_counts_names_and_format_values_never_other_values(
         SURFACE: {"options.expected_schema.comment": 1, "options.skip_rows": 1, "sheet_name": 1}
     }
     assert snap["refused_values"] == {"options.format": {"sqlite": 1}, "output_format": {"xml": 1}}
-    assert CALLER_DATA not in json.dumps(snap)
+    assert CALLER_DATA not in kit.readable(snap)
     lines = logged(caplog)
     assert CALLER_DATA not in lines
     kinds = [r.kind for r in caplog.records if r.getMessage() == "demand_signal"]  # type: ignore[attr-defined]
