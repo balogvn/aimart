@@ -109,9 +109,21 @@ Module docstrings explain the why; read the one you are about to change.
   refused for before the quote (`unknown_arguments`, from `argument_checker`, `_body_check` and
   `_upload_check`; at most 10 a call); a refused value of a format field only (`refused_value`:
   `output_format`, `options.format`, preview/query `format`; lowercased, else "(other)"); what
-  each successful hosted convert returned (`output_format`, from `Service._convert`); and the
-  free `request_capability` tool / `POST /v1/feedback`. Every recorder is wrapped and never
-  raises (a failure is logged by type); a counter holds at most 500 keys, then "(other)". Logged
+  each successful hosted convert returned (`output_format`, from `Service._convert`); the
+  free `request_capability` tool / `POST /v1/feedback`; and what became of each request to a
+  paid route or tool (`payment`, by surface: `quoted`, `settled`, `unavailable`, `interrupted`,
+  or `refused` / `not charged` / `settle failed` with a reason, from REST's
+  `payments.http_middleware` (`rest_payment_outcome`, reading the SDK's 402 and receipt headers;
+  `_Answered` notes a verify or settle that raised; the upload form check counts its own
+  refusals) and the MCP gate's branches). A reason is kept only as a code (`payment_reason`:
+  lowercase snake_case up to 96 characters, words of at most 16, at most 4 digits in a word, no
+  run of 6 hex digits holding a digit, nor of 8), else "(other)": the payment and the
+  payer are never read into it, and an unbroken address, key or hash, or an amount of 5 or
+  more digits, in a reason makes it "(other)". The file's keys are checked again when it loads
+  (`_payment_key`, `_surface`). A
+  quote is counted, not logged. Every recorder is wrapped and never
+  raises (a failure is logged by type); a counter holds at most 500 keys (a surface's
+  outcomes 100), then "(other)". Logged
   as `demand_signal`; `GET /v1/demand` behind `AIMART_ADMIN_TOKEN`, read with
   `scripts/demand_report.py`. With `AIMART_DEMAND_STATE_DIR` set (on Modal `/artifacts/.demand`,
   on the Volume; `Settings` refuses one inside the artifact directory that is not a dot-folder)
@@ -836,6 +848,23 @@ after a rollback, and overwrite the file. `output_formats` counts every conversi
 paid or not: one whose settlement then failed, or whose caller left, is counted too (the script,
 deploy/README.md and privacy.md say so); counting where the payment layer commits a call's
 outputs would count only sales.
+Known gaps of `payments` (0.5.0, counted from that deploy on): a paying agent's first, unpaid
+request is a quote, so each payment is counted twice (`quoted`, then what became of it), and
+an agent that pays without asking first is not (the script says so). On REST a reason is read
+from the SDK's answer: a facilitator that refuses in words, not a code, is "(other)", as is an
+exception outside `_Answered`; `not charged` gives REST's HTTP status (`http_404`), or
+`internal_error` for a crash, and MCP's error code. `interrupted` is a cancellation (the caller
+left), which can come during a settlement: whether money moved then is on the chain alone, as
+the logs hold no receipt for it. A rollback to 0.4.x drops the table at its next save (`_Saved`
+ignores unknown keys). A request refused before the payment layer sees it (the body limit's
+413, the rate limit's 429) is not counted here, nor an unpaid one refused before its quote:
+the other signals count what those were refused for. The SDK answers a v1 payment sent as
+PAYMENT-SIGNATURE with a 500 (it fails to read it), counted as `refused: x402_v1`. Accepted
+by design: a number of at most 4 digits is kept in a reason (`erc3009`, `permit2_2612` need it;
+so a $0.002 or $0.005 price, 2000 or 5000 units, can be), as is an address cut into words of at
+most 5 hex digits, which only a facilitator could write. A saved surface is checked on load for
+its shape and an unbroken run of 12 hex digits only (`_surface`): a hand-edited `state.json`
+could keep a base58 key, or a cut address, in one (review 2026-12-13).
 The docs read from main (SKILL.md, the recipes, README) are live at merge: merge, release and
 deploy together. Already broken before it, and filed apart: verify with `artifact_id` compares
 the stored record, not the bytes, though README, the guide, `verify_provenance` and `VerifyBody`

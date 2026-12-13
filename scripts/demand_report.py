@@ -51,6 +51,32 @@ FIELDS = {
     "format": "format (preview and query results)",
 }
 CASE = " (case)"  # demand.py: a value the field offers, refused only for its capitals
+# What became of a call to a paid feature (demand.py's payments), as the owner reads it.
+PAID_WHERE = {"rest": "REST", "mcp": "MCP tool"}
+OUTCOMES = {
+    "quoted": "asked the price, sent no payment",
+    "settled": "paid",
+    "unavailable": "no payment service answered: not charged",
+    "interrupted": "cut short mid-call, as when the caller goes away: result withheld",
+}
+REASONED = {
+    "refused": "payment refused",
+    "not charged": "the call failed: not charged",
+    "settle failed": "the work ran, its payment failed: result withheld",
+}
+REASONS = {
+    "insufficient_funds": "the wallet had too little USDC",
+    "verify_error": "no payment service could check it",
+    "settle_error": "the payment service did not answer",
+    "no_matching_requirement": "not the price, network or payee quoted",
+    "unreadable_payment": "the payment could not be read",
+    "x402_v1": "an x402 version 1 payment, which is not taken",
+    "x402_v1_header": "an x402 version 1 payment, which is not taken",
+    "invalid_request": "the request itself was invalid",
+    "internal_error": "a crash in the service",
+    "http_499": "the caller went away before its answer",
+    "settlement_pending": "sent but not confirmed: look the transaction up",
+}
 
 
 class ReportError(Exception):
@@ -233,6 +259,24 @@ def _where(surface: str) -> str:
     return f"{WHERE[kind]} {place}" if kind in WHERE and place else surface
 
 
+def _paid_where(surface: str) -> str:
+    kind, _, place = surface.partition(":")
+    return f"{PAID_WHERE[kind]} {place}" if kind in PAID_WHERE and place else surface
+
+
+def _outcome(key: str) -> str:
+    """What became of a paid call, from its counter key ('refused: insufficient_funds')."""
+    if key in OUTCOMES:
+        return OUTCOMES[key]
+    kind, sep, reason = key.partition(": ")
+    if not sep or kind not in REASONED:
+        return key
+    why = REASONS.get(reason)
+    if why is None and reason.startswith("http_"):
+        why = f"answered HTTP {reason[len('http_') :]}"
+    return f"{REASONED[kind]}: {reason}" + (f" ({why})" if why else "")
+
+
 def _section(title: str, report: dict[str, Any], key: str, body: list[str]) -> list[str]:
     if key not in report:
         body = ["  (this server's version does not report these yet)"]
@@ -287,6 +331,17 @@ def summary(report: dict[str, Any], base: str) -> str:
     elif kept is False:
         lines.append("The counts start again whenever the server restarts.")
 
+    paid = []
+    for surface, counts in _groups(report.get("payments")):
+        shown = [(_outcome(key), n) for key, n in counts]
+        paid += [f"  {_paid_where(surface)}", *_lines(shown, "    ")]
+    lines += _section(
+        "Calls to paid features, by what became of them (an agent that pays asks the price "
+        "first, so each payment also counts once as asking it):",
+        report,
+        "payments",
+        paid or ["  nothing yet"],
+    )
     lines += _section(
         "File types refused (conversions turned down for the file's type):",
         report,
@@ -331,10 +386,15 @@ def summary(report: dict[str, Any], base: str) -> str:
     )
     lines += _requests(report)
     limit = report.get("key_limit")
+    outcomes = report.get("outcome_limit")
+    past = f", and any past the first {limit} of a list" if limit else ""
+    if past and outcomes:
+        past += f" ({outcomes} for a paid feature's outcomes)"
     lines += [
         "",
-        '"(other)" counts names or values too long or too unusual to keep'
-        + (f", and any past the first {limit} of a list." if limit else "."),
+        '"(other)" counts names, values or payment reasons too long or too unusual to keep'
+        + past
+        + ".",
     ]
     return "\n".join(lines)
 

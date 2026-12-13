@@ -1,6 +1,6 @@
 """Demand signals: what agents asked for, what they were refused, and what they chose.
 
-Five signals, all free to the caller and costing nothing to run (structured log lines, which the
+Six signals, all free to the caller and costing nothing to run (structured log lines, which the
 host keeps, and the counters behind ``GET /v1/demand``):
 
 * ``unsupported_format``: a conversion refused for its file type. Only the extension is kept,
@@ -20,14 +20,23 @@ host keeps, and the counters behind ``GET /v1/demand``):
   counts too (AGENTS.md, known gaps).
 * ``capability_request``: an agent says, in its own words, what it needed and what it would
   pay, through the free ``request_capability`` tool or ``POST /v1/feedback``.
+* ``payment``: what became of each request to a paid REST route or MCP tool (``OUTCOMES``):
+  quoted, refused and why, not charged and why, settlement failed and why, settled. A reason is
+  kept only as a code ('insufficient_funds'), else "(other)" (``payment_reason``): never the
+  payment or the payer, and a reason that holds an unbroken address, key or transaction hash,
+  or an amount of 5 or more digits, is "(other)". Without it, a quiet week could
+  not tell agents that stopped calling from agents whose payments were refused: a refused
+  payment was a 402 like any quote (2026-12-11). A quote is counted but not logged: it is most
+  of the traffic, and each REST one is already its access-log line.
 
-Until 0.4.0 only the first and the last were counted, in memory. What a paid call was refused
+Until 0.4.0 only the first and the fifth were counted, in memory. What a paid call was refused
 for stayed invisible (the access log holds no argument names, and an MCP refusal is logged as
 "/mcp 200"), and every deploy emptied the report: after 0.3.0's (2026-12-01) it showed nothing.
 
-Every counter holds at most ``MAX_KEYS`` keys; later keys are counted as "(other)", so callers
-cannot grow it. Recording never raises and never changes a response: each recorder is wrapped
-(``_never_raises``) and a failure is logged by its type alone, never with the values.
+Every counter holds at most ``MAX_KEYS`` keys (a paid route's or tool's outcomes
+``MAX_OUTCOMES``); later keys are counted as "(other)", so callers cannot grow it. Recording
+never raises and never changes a response: each recorder is wrapped (``_never_raises``) and a
+failure is logged by its type alone, never with the values.
 
 Kept across restarts and deploys when the deployment names a folder that outlives the instance,
 ``AIMART_DEMAND_STATE_DIR`` (on Modal ``/artifacts/.demand``, on the Volume, a dot-folder no
@@ -39,7 +48,8 @@ report said "kept across restarts and deploys" there too. Loaded at startup (ref
 ``SAVE_INTERVAL_S`` while something changed, and once more at shutdown (the app's lifespan
 calls ``flush``); a temporary file that a killed container left behind is deleted once it is
 ``ORPHAN_AGE_S`` old. A request's text is deleted ``RETENTION_DAYS`` days after it was sent, by
-the running service; the counts hold only names and sanitized format values, and are kept. A
+the running service; the counts hold only names, sanitized format values and payment outcome
+codes, and are kept. A
 missing file starts the report; an unusable one starts it again, with one WARNING that names
 the problem and never the content. Without the setting the report stays in memory.
 
@@ -77,14 +87,18 @@ _RECENT_REQUESTS = 200
 
 OTHER = "(other)"
 MAX_KEYS = 500  # keys in one counter; later keys are counted as OTHER
+# Outcomes kept for one paid route or tool; later ones are counted as OTHER. A few happen (four
+# without a reason, and the reasons met), and the file's size bound counts on so few.
+MAX_OUTCOMES = 100
 MAX_NAMES = 10  # names recorded from one refused call
 RETENTION_DAYS = 30  # how long a capability request's text is kept
 SAVE_INTERVAL_S = 5.0
 STATE_FILE = "state.json"
 STATE_VERSION = 1  # a future format must stay readable here, or a rollback starts afresh
-# Over three times the largest file this release writes (4.8 MB: 200 requests of the longest
-# texts in astral characters, which JSON writes as 12 bytes each, and every counter full;
-# test_demand_state.py builds it). A larger one is refused unread (``_read``).
+# Over three times the largest file this release writes (5.0 MB: 200 requests of the longest
+# texts in astral characters, which JSON writes as 12 bytes each, and every counter full, the
+# payments table's included; test_demand_state.py builds it). A larger one is refused unread
+# (``_read``).
 MAX_STATE_BYTES = 16 * 1024 * 1024
 ORPHAN_AGE_S = 300.0  # a save's temporary file this old is no save in progress
 ORPHAN_CHECK_S = 60.0  # how often flush looks for one
@@ -100,6 +114,29 @@ _MAX_ERRORS = 100  # validation errors read from one refusal: pydantic lists eve
 _MAX_LISTED = 10_000  # a refusal with more is not listed again (invalid_fields)
 _TMP_PREFIX, _TMP_SUFFIX = ".state-", ".tmp"  # _replace's temporary file
 _DAY_S = 86_400
+
+# What became of a request to a paid route or tool (``payment``). Each is the start of a counter
+# key; the last three name a reason after ": " ('refused: insufficient_funds').
+QUOTED = "quoted"  # sent no payment: answered with the price (REST 402, MCP PaymentRequired)
+SETTLED = "settled"  # paid: the facilitator settled it
+UNAVAILABLE = "unavailable"  # no facilitator could quote or verify (503): nothing charged
+INTERRUPTED = "interrupted"  # cut short by a cancellation (the caller left): result withheld
+REFUSED = "refused"  # a payment came and was refused before the work: nothing charged
+NOT_CHARGED = "not charged"  # a payment came, but the call failed or was invalid: not settled
+SETTLE_FAILED = "settle failed"  # the work ran and its settlement failed: its result withheld
+OUTCOMES = (QUOTED, SETTLED, UNAVAILABLE, INTERRUPTED, REFUSED, NOT_CHARGED, SETTLE_FAILED)
+_REASONED = (REFUSED, NOT_CHARGED, SETTLE_FAILED)
+# A reason's shape: x402's codes, the facilitators' and the service's own fit it (the longest
+# is 85 characters, the longest word 13, the most digits in a word 4: 'eip2612', '2612'), and
+# none holds a run of 6 hex digits with a digit in it, nor of 8 ('cap_exceeded' holds 'ceeded').
+# An address or a hash is such a run, a base58 key one word of 32 or more characters, an amount
+# a word of 5 or more digits: each makes the reason "(other)".
+_REASON = re.compile(r"[a-z][a-z0-9_]{1,95}")
+_REASON_WORD = 16  # characters in one '_'-separated word
+_REASON_DIGITS = 4  # digits in one word ('permit2_2612_amount_mismatch')
+_REASON_HEX_LETTERS = 8  # hex letters alone in a row: words reach 7 ('defaced', 'succeeded')
+_REASON_HEX = re.compile(r"[0-9a-f]{6,}")
+_SURFACE_HEX = re.compile(r"[0-9a-f]{12,}")  # an address or a hash: in no surface the service names
 
 
 def _never_raises[**P](record: Callable[P, None]) -> Callable[P, None]:
@@ -207,22 +244,72 @@ def _saved_value(key: str) -> str:
 def _surface(surface: str) -> str:
     """Where a signal came from: built by the service ('mcp:<tool>', 'rest:POST /v1/convert'),
     checked all the same, since it is a counter's key."""
-    return surface if _SURFACE.fullmatch(surface) else OTHER
+    if _SURFACE.fullmatch(surface) and not _SURFACE_HEX.search(surface.lower()):
+        return surface
+    return OTHER
 
 
-def _admitted(keys: Mapping[str, object], key: str) -> str:
-    """``key``, or OTHER once ``keys`` is full: MAX_KEYS keys, one place kept for OTHER."""
+def payment_reason(reason: object) -> str:
+    """Why a payment was refused or not settled, as recorded: a code, lowercased, else OTHER.
+
+    Facilitators answer with codes ('insufficient_funds', 'invalid_exact_evm_payload_signature'),
+    which the x402 SDK passes on; the service's own are codes too ('verify_error', 'http_400').
+    Anything else is a message: an exception's, or a facilitator's own wording, which can quote
+    its whole answer, an address, a key, an amount or the payer's payload. A code is
+    lowercase letters, digits and '_', at most 96 characters, in words of at most 16, with at
+    most 4 digits in a word, and no run of 6 hex digits that holds a digit, nor of 8.
+    """
+    if not isinstance(reason, str) or len(reason) > 128:  # never lowercase a megabyte of text
+        return OTHER
+    code = reason.strip().lower()
+    if not _REASON.fullmatch(code):
+        return OTHER
+    for run in _REASON_HEX.findall(code):  # 'ceeded' in 'cap_exceeded' is a word, not hex
+        if len(run) >= _REASON_HEX_LETTERS or any(ch.isdigit() for ch in run):
+            return OTHER
+    for word in code.split("_"):
+        if len(word) > _REASON_WORD or sum(ch.isdigit() for ch in word) > _REASON_DIGITS:
+            return OTHER
+    # _REASON admits no line break, so this changes nothing; it says so to CodeQL, as in
+    # format_value (PR #69).
+    return code.replace("\n", "")
+
+
+def payment_outcome(outcome: str, reason: object = None) -> str:
+    """A counter key of the ``payment`` signal: ``outcome`` (one of OUTCOMES), and after one
+    that names a reason, the reason as ``payment_reason`` records it."""
+    if outcome in _REASONED:
+        return f"{outcome}: {payment_reason(reason)}"
+    return outcome if outcome in OUTCOMES else OTHER
+
+
+def _payment_key(key: str) -> str:
+    """A ``payment`` counter key, from a caller or read back from the file: itself when
+    ``payment_outcome`` would make it (its reason a code ``payment_reason`` keeps, or OTHER),
+    else OTHER."""
+    outcome, said, reason = key.partition(": ")
+    if not said:
+        return key if key in OUTCOMES and key not in _REASONED else OTHER
+    if outcome in _REASONED and (reason == OTHER or payment_reason(reason) == reason):
+        return key
+    return OTHER
+
+
+def _admitted(keys: Mapping[str, object], key: str, limit: int = MAX_KEYS) -> str:
+    """``key``, or OTHER once ``keys`` is full: ``limit`` keys, one place kept for OTHER."""
     if key in keys or key == OTHER:
         return key
-    return key if len(keys) < MAX_KEYS - (OTHER not in keys) else OTHER
+    return key if len(keys) < limit - (OTHER not in keys) else OTHER
 
 
-def _count(counter: Counter[str], key: str, n: int = 1) -> None:
-    counter[_admitted(counter, key)] += n
+def _count(counter: Counter[str], key: str, n: int = 1, limit: int = MAX_KEYS) -> None:
+    counter[_admitted(counter, key, limit)] += n
 
 
-def _count_in(table: dict[str, Counter[str]], group: str, key: str, n: int = 1) -> None:
-    _count(table.setdefault(_admitted(table, group), Counter()), key, n)
+def _count_in(
+    table: dict[str, Counter[str]], group: str, key: str, n: int = 1, limit: int = MAX_KEYS
+) -> None:
+    _count(table.setdefault(_admitted(table, group), Counter()), key, n, limit)
 
 
 def _ranked(counts: Mapping[str, int]) -> dict[str, int]:
@@ -287,6 +374,7 @@ class DemandSignals:
         self._unknown: dict[str, Counter[str]]  # surface -> argument name -> count
         self._refused: dict[str, Counter[str]]  # format field -> value -> count
         self._outputs: Counter[str]
+        self._payments: dict[str, Counter[str]]  # surface -> payment_outcome key -> count
         self._requests: deque[dict[str, Any]]
         self._request_count: int
         self._started: float
@@ -306,6 +394,7 @@ class DemandSignals:
         self._unknown = {}
         self._refused = {}
         self._outputs = Counter()
+        self._payments = {}
         self._requests = deque(maxlen=_RECENT_REQUESTS)
         self._request_count = 0
         self._started = time.time()
@@ -365,6 +454,21 @@ class DemandSignals:
             _count(self._outputs, chosen)
             self._dirty = True
         log.info("demand_signal", extra={"kind": "output_format", "format": chosen})
+
+    @_never_raises
+    def payment(self, surface: str, outcome: str) -> None:
+        """What became of one request to a paid route or tool: ``outcome`` is a key that
+        ``payment_outcome`` made ('refused: insufficient_funds'); any other is OTHER.
+
+        Logged too, but for a quote: quotes are most of the traffic (about 1,950 of 4,300
+        requests on 2026-12-10, every one a 402), and each REST quote is its access-log line.
+        """
+        where, shown = _surface(surface), _payment_key(outcome)
+        with self._lock:
+            _count_in(self._payments, where, shown, limit=MAX_OUTCOMES)
+            self._dirty = True
+        if shown != QUOTED:
+            log.info("demand_signal", extra={"kind": "payment", "surface": where, "outcome": shown})
 
     @_never_raises
     def invalid_fields(
@@ -432,11 +536,13 @@ class DemandSignals:
                 "unknown_arguments": {k: _ranked(v) for k, v in sorted(self._unknown.items())},
                 "refused_values": {k: _ranked(v) for k, v in sorted(self._refused.items())},
                 "output_formats": _ranked(self._outputs),
+                "payments": {k: _ranked(v) for k, v in sorted(self._payments.items())},
                 "capability_requests_total": self._request_count,
                 "capability_requests_recent": [dict(r) for r in self._requests],
                 "recent_limit": _RECENT_REQUESTS,
                 "request_retention_days": RETENTION_DAYS,
                 "key_limit": MAX_KEYS,
+                "outcome_limit": MAX_OUTCOMES,
                 "kept_across_restarts": kept,
                 "note": (
                     f"kept across restarts and deploys (a request's text for {RETENTION_DAYS} "
@@ -527,6 +633,7 @@ class DemandSignals:
             "unknown_arguments": {k: dict(v) for k, v in self._unknown.items()},
             "refused_values": {k: dict(v) for k, v in self._refused.items()},
             "output_formats": dict(self._outputs),
+            "payments": {k: dict(v) for k, v in self._payments.items()},
             "capability_requests_total": self._request_count,
             "capability_requests": [dict(r) for r in self._requests],
         }
@@ -582,6 +689,9 @@ class DemandSignals:
                     _count_in(self._refused, field, _saved_value(value), n)
         for fmt, n in _by_count(saved.output_formats):
             _count(self._outputs, format_value(fmt), n)
+        for surface, outcomes in sorted(saved.payments.items()):
+            for outcome, n in _by_count(outcomes):
+                _count_in(self._payments, _surface(surface), _payment_key(outcome), n, MAX_OUTCOMES)
         self._request_count = saved.capability_requests_total
         cutoff = time.time() - RETENTION_DAYS * _DAY_S
         recent = sorted(
@@ -674,6 +784,9 @@ class _Saved(BaseModel):
     unknown_arguments: dict[str, dict[str, _Count]] = Field(default_factory=dict)
     refused_values: dict[str, dict[str, _Count]] = Field(default_factory=dict)
     output_formats: dict[str, _Count] = Field(default_factory=dict)
+    # Since 0.5.0: a file an older release wrote has none, and an older release ignores it (and
+    # drops it at its next save, after a rollback).
+    payments: dict[str, dict[str, _Count]] = Field(default_factory=dict)
     capability_requests_total: _Count = 0
     capability_requests: list[_SavedRequest] = Field(default_factory=list)
 

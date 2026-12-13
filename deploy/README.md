@@ -573,8 +573,11 @@ by default), so Cloud Logging indexes the fields.
 The report says what agents tried to buy: the file types refused, the names of arguments the
 service does not take (never what they held), the format values it does not offer, which
 export formats the conversions that ran chose (paid or not: a conversion whose payment then
-failed is counted too), and what agents asked for in their own words through
-`request_capability`. Each signal is also logged as a `demand_signal` line; without a
+failed is counted too), what became of each call to a paid feature (asked the price, paid,
+refused and why, failed and not charged, or its payment failed; since 0.5.0, the reason as a
+code such as `insufficient_funds`, never the payment or the wallet), and what agents asked for
+in their own words through `request_capability`. Each signal but a price asked is also logged
+as a `demand_signal` line; without a
 token, those log lines are the interface ([docs/discovery.md](../docs/discovery.md)): on
 modal.com, open the app's **Logs** and search for `demand_signal`. The report holds what agents
 wrote, in their own words, so it stays private: never in a GitHub Actions log, which is public

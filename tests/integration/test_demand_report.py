@@ -307,11 +307,13 @@ async def test_the_report_shows_every_counter_and_its_bounds(h: kit.AppHarness) 
         "unknown_arguments",
         "refused_values",
         "output_formats",
+        "payments",
         "capability_requests_total",
         "capability_requests_recent",
         "recent_limit",
         "request_retention_days",
         "key_limit",
+        "outcome_limit",
         "kept_across_restarts",
         "note",
     }
