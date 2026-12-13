@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/balogvn/aimart/compare/v0.5.0...v0.5.1) (2026-12-13)
+
+
+### Bug fixes
+
+* **payments:** redact credentials from facilitator text before payers and logs get it ([2455b4f](https://github.com/balogvn/aimart/commit/2455b4fc8c5ce4621265690e3d494f4a075175f8))
+* **payments:** redact credentials from facilitator text before payers and logs get it ([9ae2745](https://github.com/balogvn/aimart/commit/9ae2745c1e65bc49c2751547f69047a6f2ec931f))
+
 ## [0.5.0](https://github.com/balogvn/aimart/compare/v0.4.2...v0.5.0) (2026-12-13)
 
 
