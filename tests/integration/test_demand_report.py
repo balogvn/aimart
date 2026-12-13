@@ -192,14 +192,10 @@ async def test_values_never_reach_the_log_or_the_report(
     with caplog.at_level(logging.INFO):
         for refusal in REFUSALS.values():
             await refusal.send(h)
-    lines = [
-        json.dumps({**r.__dict__, "msg": r.getMessage()}, default=str)
-        for r in caplog.records
-        if r.name.startswith("aimart")
-    ]
-    assert sum('"msg": "demand_signal"' in line for line in lines) >= len(REFUSALS)
-    assert not [line for line in lines if SECRET in line]
-    assert SECRET not in json.dumps(await report(h), ensure_ascii=False)
+    lines = kit.logged_text(r for r in caplog.records if r.name.startswith("aimart"))
+    assert lines.count('"msg": "demand_signal"') >= len(REFUSALS)
+    assert SECRET not in lines
+    assert SECRET not in kit.readable(await report(h))
 
 
 class _BrokenLock:
@@ -226,7 +222,7 @@ async def test_recording_never_changes_a_refusal(
     assert facilitator.verified == []
     failed = [r for r in caplog.records if r.getMessage() == "demand signal not recorded"]
     assert failed, "the recorder did not fail: the test proves nothing"
-    assert SECRET not in json.dumps([r.__dict__ for r in failed], default=str)
+    assert SECRET not in kit.logged_text(failed)
 
 
 async def test_each_conversion_counts_what_it_returned(

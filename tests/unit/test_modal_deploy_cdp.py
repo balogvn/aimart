@@ -212,7 +212,10 @@ def test_no_key_is_fine_and_says_who_settles() -> None:
             "does not look like a CDP API key ID",
         ),
         (
-            {"AIMART_CDP_API_KEY_ID": KEY_ID, "AIMART_CDP_API_KEY_SECRET": '{"id": "x"}'},
+            {
+                "AIMART_CDP_API_KEY_ID": KEY_ID,
+                "AIMART_CDP_API_KEY_SECRET": '{"id": "x", "privateKey": "<ed25519>"}',
+            },
             "whole downloaded key file",
         ),
         (
@@ -234,3 +237,5 @@ def test_a_wrong_key_stops_the_deploy_saying_what_is_wrong_and_not_what_it_is(
     assert says in result.stderr
     assert secret[:40] not in said(result)
     assert KEY_ID not in said(result)
+    for given in filled.values():  # nor what this case gave it, even a wrong value
+        assert given[:40] not in said(result)

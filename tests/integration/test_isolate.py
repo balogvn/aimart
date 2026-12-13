@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+import aimart_testkit as kit
 from aimart_parquet import errors
 from aimart_parquet.config import Settings
 from aimart_parquet.engine import isolate
@@ -49,7 +50,7 @@ def test_unexpected_exception_is_an_internal_error(caplog: pytest.LogCaptureFixt
     assert info.value.message == "Internal error (ValueError)."
     assert "ValueError" in caplog.text
     assert "raise_value_error" in caplog.text
-    assert "unexpected bug" not in caplog.text
+    assert "unexpected bug" not in kit.logged_text(caplog.records)
 
 
 def test_the_job_temp_directory_is_removed_even_when_the_child_is_killed(

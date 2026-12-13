@@ -425,7 +425,7 @@ async def test_no_payment_detail_is_ever_recorded(
         facilitator.valid = False
         await paid_tool(h, "convert_to_parquet", CONVERT)
     report = json.dumps(await counted(h))
-    lines = "\n".join(json.dumps(r.__dict__, default=str) for r in payment_lines(caplog))
+    lines = kit.logged_text(payment_lines(caplog))
     payer = eth_account.Account.from_key(kit.PAYER_KEY).address
     amount = str(facilitator.verified[0][1].amount)
     for detail in (payer, kit.PAYER, kit.PAY_TO_EVM, kit.TX_HASH, amount, "0x"):
@@ -482,7 +482,7 @@ async def test_a_reason_that_quotes_the_payment_is_recorded_as_other(
         MCP: {"quoted": 1, "refused: (other)": 1},
         REST: {"quoted": 2, "refused: (other)": 1, "settle failed: (other)": 1},
     }
-    lines = "\n".join(json.dumps(r.__dict__, default=str) for r in payment_lines(caplog))
+    lines = kit.logged_text(payment_lines(caplog))
     for detail in (kit.PAYER[2:], BASE58, "19999", "1234", "cd" * 16, kit.PAYER[2:12]):
         assert detail.lower() not in json.dumps(report).lower(), detail
         assert detail.lower() not in lines.lower(), detail
@@ -529,4 +529,4 @@ async def test_a_failure_to_classify_changes_no_answer_and_is_logged_by_its_type
     assert await counted(h) == {}
     lines = [x for x in caplog.records if x.getMessage() == "payment outcome not counted"]
     assert [x.error for x in lines] == ["KeyError", "KeyError"]  # type: ignore[attr-defined]
-    assert "synthetic detail" not in json.dumps([x.__dict__ for x in lines], default=str)
+    assert "synthetic detail" not in kit.logged_text(lines)

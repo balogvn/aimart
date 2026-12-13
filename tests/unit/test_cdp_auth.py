@@ -211,7 +211,10 @@ def test_a_key_that_cannot_be_used_is_named_without_its_value(
         load_key(secret)
     message = str(raised.value)
     assert "AIMART_CDP_API_KEY_SECRET" in message
-    for piece in secret.split():
+    pieces = secret.split()
+    if secret.startswith("{"):  # a whole key file: its values, bare, not its JSON punctuation
+        pieces = [str(value) for value in json.loads(secret).values()]
+    for piece in pieces:
         if len(piece) >= 8 and "-----" not in piece:
             assert piece not in message
     assert raised.value.__cause__ is None or secret not in str(raised.value.__cause__)

@@ -98,6 +98,9 @@ def test_the_check_says_what_is_wrong_with_a_token_pair(env: dict[str, str], say
     assert says in result.stderr
     assert TOKEN_ID not in said(result)  # never echo a credential, even a wrong one
     assert TOKEN_SECRET not in said(result)
+    for given in env.values():  # nor what this case gave it in their place
+        if given.strip() and given != "<unset>":
+            assert given.strip() not in said(result)
 
 
 @needs_bash

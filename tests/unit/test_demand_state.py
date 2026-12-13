@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+import aimart_testkit as kit
 from aimart_parquet import demand as demand_module
 from aimart_parquet.api.app import create_app
 from aimart_parquet.artifacts import LocalArtifactStore
@@ -142,7 +143,7 @@ def test_a_failed_save_keeps_the_last_file_and_is_retried(
     [warning] = warnings(caplog)
     assert warning.getMessage() == "demand report not saved"
     assert warning.error == "OSError"  # type: ignore[attr-defined]
-    assert SECRET not in json.dumps(warning.__dict__, default=str)
+    assert SECRET not in kit.logged_text([warning])
     with caplog.at_level(logging.INFO, logger="aimart.demand"):
         demand.flush()
     assert state(tmp_path / ".demand")["output_formats"] == {"csv": 1, "xlsx": 1}
@@ -200,14 +201,14 @@ def test_an_unusable_file_starts_afresh_with_one_warning_that_never_quotes_it(
     [warning] = warnings(caplog)
     assert problem in warning.getMessage()
     assert warning.problem in warning.getMessage()  # type: ignore[attr-defined]
-    assert SECRET not in json.dumps(warning.__dict__, default=str)
+    assert SECRET not in kit.logged_text([warning])
     snap = demand.snapshot()
     assert snap["unknown_arguments"] == {}
     assert snap["capability_requests_recent"] == []
     assert abs(snap["since"] - time.time()) < 5
     saved = state(folder)  # replaced by a fresh report at once
     assert saved["version"] == demand_module.STATE_VERSION
-    assert SECRET not in json.dumps(saved)
+    assert SECRET not in kit.readable(saved)
 
 
 def test_a_state_folder_that_cannot_be_written_never_stops_the_service(
@@ -242,7 +243,7 @@ def test_a_bug_while_loading_never_stops_the_service(
         demand = DemandSignals(tmp_path / ".demand")
     [warning] = warnings(caplog)
     assert warning.problem == "it could not be loaded (RuntimeError)"  # type: ignore[attr-defined]
-    assert SECRET not in json.dumps(warning.__dict__, default=str)
+    assert SECRET not in kit.logged_text([warning])
     assert demand.snapshot()["unknown_arguments"] == {}  # nothing half-restored is kept
 
 
@@ -295,7 +296,7 @@ def test_a_loaded_file_is_bounded_and_sanitized_like_live_signals(tmp_path: Path
     unknown = snap["unknown_arguments"]["mcp:convert_to_parquet"]
     assert len(unknown) == MAX_KEYS
     assert unknown[OTHER] >= 7  # the most counted key is kept, as (other): no value survives
-    assert SECRET not in json.dumps(snap)
+    assert SECRET not in kit.readable(snap)
     assert snap["unsupported_formats"] == {".pptx": 2, OTHER: 1}
     assert snap["refused_values"] == {"output_format": {"xml": 3}}  # no other field's values
     assert len(snap["capability_requests_recent"]) == 200
@@ -476,9 +477,9 @@ def test_a_file_larger_than_any_this_release_writes_is_refused_unread(
     assert warning.problem == (  # type: ignore[attr-defined]
         f"it holds {size:,} bytes, more than the {size - 1:,} this release reads"
     )
-    assert SECRET not in json.dumps(warning.__dict__, default=str)
+    assert SECRET not in kit.logged_text([warning])
     assert demand.snapshot()["capability_requests_recent"] == []
-    assert SECRET not in (folder / STATE_FILE).read_text()  # replaced at once
+    assert SECRET not in kit.readable(state(folder))  # replaced at once
 
 
 def test_the_largest_file_this_release_writes_is_well_under_the_cap(tmp_path: Path) -> None:

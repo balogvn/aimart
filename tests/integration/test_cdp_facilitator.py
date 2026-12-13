@@ -14,6 +14,7 @@ import base64
 import functools
 import json
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -146,19 +147,21 @@ def cdp_wire(monkeypatch: pytest.MonkeyPatch) -> Callable[[FakeCdp], CdpFacilita
     return build  # type: ignore[return-value]
 
 
-def all_logged(caplog: pytest.LogCaptureFixture) -> str:
-    return "\n".join(r.getMessage() + repr(r.__dict__) for r in caplog.records)
+def all_logged(records: list[logging.LogRecord]) -> str:
+    return "\n".join(r.getMessage() + repr(r.__dict__) for r in records)
 
 
 @pytest.fixture
 def no_secret_logged(caplog: pytest.LogCaptureFixture, secret: tuple[str, Any]) -> Iterator[None]:
     caplog.set_level(logging.INFO)
     yield
-    text = all_logged(caplog)
+    # Past the yield, caplog.records holds only the teardown's records: read the test's own.
+    text = all_logged(caplog.get_records("setup") + caplog.get_records("call"))
     assert secret[0] not in text
     assert secret[0][:20] not in text
     assert KEY_ID not in text
     assert "Bearer " not in text
+    assert not re.search(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+", text)  # nor a token it made, bare
 
 
 # ------------------------------------------------------------------------------ authenticated
@@ -255,6 +258,11 @@ async def test_a_key_refused_mid_call_is_an_unpaid_failure_and_an_error_line(
     refused = [r for r in caplog.records if "refused this service's API key" in r.getMessage()]
     assert [(r.levelno, r.endpoint) for r in refused] == [(logging.ERROR, endpoint)]  # type: ignore[attr-defined]
     seen = response.text + "".join(f"{k}: {v}" for k, v in response.headers.items())
+    seen += "".join(  # what the payer is told is base64 in these headers: read it decoded
+        kit.readable(kit.decode_b64_json(response.headers[name]))
+        for name in ("payment-required", "payment-response")
+        if name in response.headers
+    )
     assert secret[0] not in seen
     assert "Bearer" not in seen
 
