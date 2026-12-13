@@ -15,6 +15,9 @@
 /src/aimart_parquet/engine/duck.py      @balogvn
 /src/aimart_parquet/engine/safety.py    @balogvn
 /src/aimart_parquet/engine/isolate.py   @balogvn
+# Credentials out of what a payer and the logs are told.
+/src/aimart_parquet/redact.py           @balogvn
+/src/aimart_parquet/logs.py             @balogvn
 
 # Quantum honesty contract and post-quantum provenance.
 /src/aimart_parquet/quantum/            @balogvn

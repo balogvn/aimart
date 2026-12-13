@@ -68,6 +68,10 @@ Module docstrings explain the why; read the one you are about to change.
   `InternalErrorMiddleware` and MCP's `_guard`): its type only, hint "Retry; if it persists,
   report it. You were not charged.". `without_paths()` strips server paths from any message
   built from a library's exception text.
+- `redact.py`: credentials out of text a payer or a log line gets: "Bearer <token>", anything
+  shaped like a JWT, and what `keep_out` was given (CDP's key ID, from `CdpAuth`).
+  `payments._Answered` cleans every facilitator answer and error with it, `payments/settle.py`
+  its readings before their length caps, and `logs.py` every line as it is written.
 - `engine/`: the pure conversion engine. `detect.py` (magic bytes over extensions; a `%PDF-` header
   anywhere in the first 1 KB), `safety.py` (gzip/zip bomb caps; `sniff_compression` and
   `unread_compression`, the compression a file starts with, bz2 by its block magic, not 'BZh'
@@ -340,6 +344,28 @@ more; "tamper-proof via quantum kernels" is not a real technique and must not be
   hold no file contents); the caller sees only its type.
 - **No server path in a reply.** Every caller-visible message built from exception text goes
   through `errors.without_paths`.
+- **No credential in a facilitator's words.** A refused verify's or settle's reason and message
+  reach the payer (`PAYMENT-REQUIRED`'s `error`, `PAYMENT-RESPONSE`, the MCP result), with the rest
+  of a settle answer (`payer`, `extra`, `extensions`, keys and values), and the SDK's HTTP client
+  raises with the facilitator's body in its message. `redact.py` takes "Bearer <token>" (after a
+  space, `%20` or `+`), anything shaped like a JWT (whole wherever it starts; cut by a length cap,
+  where a word starts) and CDP's key ID (`keep_out`, from `CdpAuth`) out where facilitator text
+  comes in: `_Answered.verify`/`settle` for every answer (each field but `transaction`) and
+  exception, and `settle.py` before each 200-character cut (a key ID cut first is one it no longer
+  knows: for that, CDP's unreadable verify answer is told by its status alone, still as a
+  `FacilitatorResponseError`). `logs.py` redacts each value of every line before writing it as JSON,
+  the SDK's own lines included (it logs a facilitator's EXTENSION-RESPONSES header as it came), all
+  but `transaction`, `pending_transaction` and `second_transaction`. Reason codes come through as
+  they were (the demand report counts them). A facilitator, or a proxy in front of it, that quoted
+  the request it refused handed the payer this service's CDP JWT, valid about 120 s for that
+  endpoint, settle's included (review 2026-12-13; `integration/test_fix_facilitator_credentials.py`,
+  `unit/test_redact.py`, `unit/test_logs.py`). Known gaps: a transaction is passed on as it came, to
+  the payer and to log lines, since both look it up on chain (a Solana signature can start as a JWT
+  does); a JWT cut inside its header and glued to a letter or a digit (a colour code, a repr escape)
+  keeps that piece of its header, which names the key ID but holds no signature; an id or a Solana
+  address that starts a word with 'eyJ' (a few in a million) reads `[redacted]` in a log line or a
+  receipt's `payer`; an exception type whose message is not built from its arguments would keep its
+  text (none a facilitator client raises does).
 - **Secrets**: never read, print or commit `.env*` (except `.env.example`), `.wallets/`,
   `.local/`, `*.pem`, `*.key`. Check a secret by length (`${#NAME}`), never by value. The server
   holds no private keys; a paying test wallet's key stays on the client side with the user.

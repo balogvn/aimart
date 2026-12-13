@@ -59,6 +59,7 @@ from aimart_parquet.payments.mcp_gate import (
 )
 from aimart_parquet.payments.pricing import Operation, active_operations, usd_to_atomic
 from aimart_parquet.payments.settle import TEXT_LIMIT, LenientSettleClient
+from aimart_parquet.redact import clean_answer, redact, redact_error
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -353,6 +354,11 @@ class _Answered:
     raises: on 2026-11-12 one 502 from the first mainnet default made every paid call a 503
     while the second answered. The SDK is handed these instead: only the facilitators that
     answered, each repeating its answer. Verify and settle go to the client untouched.
+
+    What comes back is passed on without credentials (aimart_parquet/redact.py): every field
+    of an answer but its transaction, and an exception's message, which the SDK makes the
+    payer's reason. A facilitator that quoted the request it refused would otherwise have
+    handed the payer this service's CDP token.
     """
 
     def __init__(
@@ -393,8 +399,9 @@ class _Answered:
         self, payload: PaymentPayload, requirements: PaymentRequirements
     ) -> VerifyResponse:
         try:
-            return await self._verify(payload, requirements)
-        except Exception:
+            return clean_answer(await self._verify(payload, requirements))
+        except Exception as exc:
+            redact_error(exc)
             _note_failure("verify_error")
             raise
 
@@ -468,26 +475,31 @@ class _Answered:
         )
 
     @staticmethod
-    def _still_pending(pending: SettleResponse, url: str, second: str) -> SettleResponse:
+    def _still_pending(
+        pending: SettleResponse, url: str, second: str, other: str = ""
+    ) -> SettleResponse:
         """The first, 'settlement_pending' answer, as what the payer is told.
 
         The SDK settles once more after it, and used to pass on whatever that second call gave:
-        an exception (a receipt naming no transaction), a refusal naming none, or another one.
-        The transaction the first answer named was broadcast and may still land, so it is the
-        one the payer must look up before paying again (review of 2026-11-26).
+        an exception (a receipt naming no transaction), a refusal naming none, or another one
+        (``other``). The transaction the first answer named was broadcast and may still land,
+        so it is the one the payer must look up before paying again (review of 2026-11-26).
+        The other is named in the message, redacted as any message is, and logged as it came.
         """
+        said = redact(f"{second} naming {other}" if other else second)
         log.warning(
             "facilitator's second settle of a pending payment did not settle it: the receipt "
             "names the pending transaction; check it on chain",
             extra={
                 "facilitator": url,
                 "transaction": pending.transaction[:TEXT_LIMIT],
-                "second": second[:TEXT_LIMIT],
+                "second": said[:TEXT_LIMIT],
+                "second_transaction": other[:TEXT_LIMIT],
             },
         )
         message = (
             "The facilitator broadcast this transaction without confirming it, and its second "
-            f"answer was {second}: look the transaction up before paying again."
+            f"answer was {said}: look the transaction up before paying again."
         )
         return pending.model_copy(update={"error_message": message[: 2 * TEXT_LIMIT]})
 
@@ -504,12 +516,14 @@ class _Answered:
         try:
             settled = await client.settle(payload, requirements)
         except Exception as exc:
+            redact_error(exc)
             self.failover.forget(payload)
             self._rest_after_failed_settle(client, requirements, type(exc).__name__)
             if pending is None:
                 _note_failure("settle_error")
                 raise
             return self._still_pending(pending, url, f"an error ({type(exc).__name__})")
+        settled = clean_answer(settled)  # never raises: the money may have moved
         if pending is None and is_retryable_settlement_pending(settled):
             # Kept for the SDK's one retry of a pending settlement, which must go there too.
             self.failover.keep_pending(payload, settled)
@@ -522,9 +536,8 @@ class _Answered:
             and not settled.success
             and settled.transaction != pending.transaction
         ):
-            other = f" naming {settled.transaction}" if settled.transaction else ""
             settled = self._still_pending(
-                pending, url, f"{settled.error_reason or 'a refusal'}{other}"
+                pending, url, settled.error_reason or "a refusal", settled.transaction
             )
         if pending is not None and settled.success:
             # The first answer left a 'named a transaction: check it on chain' line, which the

@@ -102,7 +102,10 @@ This order is what guarantees that no caller pays for an error and no work is gi
 
 A client that has paid must therefore read whichever header a `402` carries, because the body
 says nothing: `PAYMENT-REQUIRED` (`error`) or `PAYMENT-RESPONSE` (`errorReason`).
-[`examples/agent_pays.py`](examples/agent_pays.py) does (`refusal`).
+[`examples/agent_pays.py`](examples/agent_pays.py) does (`refusal`). Both headers, and the MCP
+result below, carry the facilitator's own words, with any credential it quoted (a bearer token,
+a JWT, the service's API key ID) replaced by `[redacted]`; a `transaction` comes as the
+facilitator named it, since it is what you look up on chain.
 
 What counts as "settled" is the service's own reading of the facilitator's answer
 (`payments/settle.py`), not the SDK's strict one, because by then the payer's money may have

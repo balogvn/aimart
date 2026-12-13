@@ -99,7 +99,11 @@ class FakeCdp:
         self.requests.append(request)
         endpoint = request.url.path.rsplit("/", 1)[-1]
         if endpoint in self.refuse or not self.authorized(request):
-            return httpx.Response(401, json=REFUSED)
+            # Quoting what it refused, as a facilitator or a proxy in front of one could: none
+            # of it may reach the payer or a log line (aimart_parquet/redact.py).
+            quoted = request.headers.get("authorization", "no Authorization header")
+            said = f"Unauthorized: refused {quoted} (key {KEY_ID})"
+            return httpx.Response(401, json={**REFUSED, "errorMessage": said})
         self.accepted.append(endpoint)
         if endpoint == "supported":
             kinds = [
