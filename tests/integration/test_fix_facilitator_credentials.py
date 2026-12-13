@@ -15,6 +15,8 @@ import base64
 import io
 import json
 import logging
+import random
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -48,6 +50,12 @@ JWT = kit.jwt_shaped(
 )
 # The key ID across settle.py's cap: cut there first, what is left of it is no key ID redact
 # knows. Taken out before the cap, it leaves the x's and "[redacted]", TEXT_LIMIT in all.
+# Where a credential would show. Not 'eyJ' anywhere: random base64 the payer is sent holds it by
+# chance (a paid result's ML-DSA-65 signature, 4,400 characters, about one in 60 of them), and
+# release PR #95 failed so. A JWT's own start ('{"alg":"', as every JWT here begins), whole or
+# cut short by a cap; or 'eyJ' where no run of base64 is under way, as a token's claims alone.
+JWT_START = JWT[:11]
+TOKEN_START = re.compile(r"(?<![A-Za-z0-9+/_-])eyJ")
 FILLER = "x" * (TEXT_LIMIT - len(REDACTED))
 ACROSS_THE_CAP = FILLER + KEY_ID
 
@@ -240,12 +248,39 @@ def rest_seen(response: httpx.Response) -> str:
 
 def assert_no_credentials(text: str, secret: str | None) -> None:
     assert "bearer" not in text.lower()
-    assert "eyJ" not in text  # a JWT starts so: whole, or what a length cap left of one
+    assert JWT_START not in text  # a JWT, whole or what a length cap left of one
+    assert not TOKEN_START.search(text), TOKEN_START.search(text)
     pieces = {KEY_ID[i : i + 8] for i in range(len(KEY_ID) - 7)}  # a cap can cut it anywhere
     assert not [piece for piece in pieces if piece in text]
     if secret is not None:  # never sent, so never quoted: here in case the service logs it
         assert secret not in text
         assert secret[:20] not in text
+
+
+@pytest.mark.parametrize(
+    "leak",
+    [
+        f"Bearer {JWT}",
+        JWT,
+        f"x{JWT}",  # glued to a word
+        JWT[:30],  # cut by a cap
+        f"cut.{JWT.split('.')[1]}",  # its claims alone
+        f"%22{JWT}",  # URL-encoded
+        KEY_ID[5:13],
+        "BEARER token",
+    ],
+)
+def test_the_check_finds_a_credential_however_it_is_quoted(leak: str) -> None:
+    with pytest.raises(AssertionError):
+        assert_no_credentials(json.dumps({"told": f"refused: {leak}"}), None)
+
+
+def test_the_check_passes_random_data_that_holds_eyj() -> None:
+    """A signature as release PR #95's result had, 'eyJ' inside it: no credential."""
+    blob = base64.b64encode(random.Random(95).randbytes(3309)).decode()
+    blob = blob[:2000] + "RHeyJh5f" + blob[2008:]
+    assert "eyJ" in blob
+    assert_no_credentials(json.dumps({"provenance": {"signature": blob}}), None)
 
 
 @pytest.mark.parametrize("case", CASES)
