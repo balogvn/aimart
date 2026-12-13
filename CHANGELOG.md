@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.0](https://github.com/balogvn/aimart/compare/v0.4.2...v0.5.0) (2026-12-13)
+
+
+### Features
+
+* **payments:** count what became of each paid call in the demand report ([f882854](https://github.com/balogvn/aimart/commit/f882854fa280c407e215ee6e7516e9be96622a2d))
+* **payments:** count what became of each paid call in the demand report ([eced7ab](https://github.com/balogvn/aimart/commit/eced7abe341e4e2491f02508999fbeb71b7d3b52))
+
+
+### Bug fixes
+
+* **docker:** upgrade glibc to 2.41-12+deb13u6 in the image (CVE-2026-136270) ([ebe6ad3](https://github.com/balogvn/aimart/commit/ebe6ad3f3e98f1d5008f08f0cbd119b89edd805f))
+* **docker:** upgrade glibc to 2.41-12+deb13u6 in the image (CVE-2026-136270) ([92c0abf](https://github.com/balogvn/aimart/commit/92c0abf467b046763d9ddccfe10d39f459c63cb2))
+
+
+### Documentation
+
+* say the hosted service settles through CDP first, then xpay, then Primer ([2516d80](https://github.com/balogvn/aimart/commit/2516d80b6c04aa9eb8e7f757aa6c3dceb32ac5a9))
+* say the hosted service settles through CDP first, then xpay, then Primer ([ec891e3](https://github.com/balogvn/aimart/commit/ec891e39363f20cc445a350ac238a6be3527f49f))
+
 ## [0.4.2](https://github.com/balogvn/aimart/compare/v0.4.1...v0.4.2) (2026-12-07)
 
 
