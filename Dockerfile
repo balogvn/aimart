@@ -77,9 +77,11 @@ LABEL org.opencontainers.image.title="aimart-parquet" \
 # through uninitialized memory; flagged by Trivy on 2026-11-27), OpenSSL 3.5.10-1~deb13u1 for
 # libssl3t64, openssl and openssl-provider-legacy (CVE-2026-107494 and CVE-2026-124709, two
 # denials of service in QUIC handling; flagged by Trivy on 2026-12-06, failing every pull
-# request's container check), and glibc 2.41-12+deb13u6 for libc6 and libc-bin (CVE-2026-136270,
+# request's container check), glibc 2.41-12+deb13u6 for libc6 and libc-bin (CVE-2026-136270,
 # a privilege escalation in setuid programs through OUTPUT_CHARSET; flagged by Trivy on
-# 2026-12-11), are in trixie-security, but the pinned python:3.13-slim-trixie
+# 2026-12-11), and shadow 1:4.17.5-0+deb13u1 for passwd and login.defs (CVE-2026-150246, a local
+# privilege escalation through a --prefix symlink race; flagged by Trivy on 2026-12-21), are in
+# trixie-security, but the pinned python:3.13-slim-trixie
 # ships the older builds, and Trivy fails the CI on them. Just those packages are upgraded, to
 # those exact versions. Remove a pin once a base image carries it: it is a no-op then, and the
 # build fails loudly when a pin goes stale (apt refuses it as a downgrade under a newer base,
@@ -90,6 +92,7 @@ RUN apt-get update \
        libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1 \
        openssl-provider-legacy=3.5.10-1~deb13u1 \
        libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 \
+       passwd=1:4.17.5-0+deb13u1 login.defs=1:4.17.5-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # The official python images ship the stdlib without .pyc files (size), so compile it here for
