@@ -5,7 +5,7 @@ Layering, outermost first:
     AccessLog -> RateLimit -> BodyLimit -> InternalError (typed 500 for any other exception)
       -> FormPeek (upload form fields, read and replayed)
       -> x402 payment middleware (REST /v1 routes only)
-      -> FastAPI routes | MCP app mounted at "/" (endpoint /mcp, paid per tool via extension)
+      -> FastAPI routes | MCP app for whatever no route takes (/mcp, paid per tool via extension)
 
 The x402 HTTP middleware is deliberately NOT in front of /mcp: initialize and tools/list must
 stay free so directories and agents can discover the tools. MCP charges per tools/call instead.
@@ -89,7 +89,7 @@ from aimart_parquet.engine.models import (
     TabularResult,
     export_format,
 )
-from aimart_parquet.errors import AimartError, ArtifactNotFound, InvalidRequest
+from aimart_parquet.errors import AimartError, ArtifactNotFound, InvalidRequest, MethodNotAllowed
 from aimart_parquet.logs import configure as configure_logging
 from aimart_parquet.mcp.server import argument_checker, build_mcp
 from aimart_parquet.payments.pricing import BY_KEY, quantum_enabled
@@ -110,6 +110,7 @@ log = logging.getLogger("aimart")
 MCP_BODY_LIMIT = 16 * 1024 * 1024
 JSON_BODY_LIMIT = 16 * 1024 * 1024
 SWEEP_INTERVAL_S = 60
+DEMAND_PATH = "/v1/demand"
 
 
 def _transport_security(settings: Settings) -> TransportSecuritySettings:
@@ -132,6 +133,25 @@ def _invalid_body(errors: Iterable[Mapping[str, Any]]) -> JSONResponse:
         "The request body is invalid.", hint="Fix the listed fields.", problems=problems
     )
     return JSONResponse(err.to_dict(), status_code=400)
+
+
+def _wrong_method(method: str, allow: str, base_url: str) -> JSONResponse:
+    """The 405 of an address that exists but takes another method: which one, and what to read.
+
+    A paid route opened in a browser or by a crawler is a GET, and it was the bare 404 of a page
+    that does not exist (254 times in a day, 2026-12-21). Not a 402: a GET cannot be paid for.
+    """
+    methods = sorted(allow.split(", "))  # a set in the router, so its order changes by process
+    takes = " or ".join(methods)
+    err = MethodNotAllowed(
+        f"This address takes {takes}, not {method}.",
+        # Not "how to call it is at": the free pages (/, /health, /llms.txt) are in neither.
+        hint=f"Send {takes} instead. The API is described at {base_url}/docs, and for a program "
+        f"at {base_url}/openapi.json. Prices: {base_url}/pricing.",
+    )
+    return JSONResponse(
+        err.to_dict(), status_code=err.http_status, headers={"Allow": ", ".join(methods)}
+    )
 
 
 def _is_json(content_type: str) -> bool:
@@ -556,6 +576,9 @@ def create_app(
         lifespan=lifespan,
         docs_url="/docs",
         redoc_url=None,
+        # x402's SDK quotes "/v1/convert/" as it does "/v1/convert". A redirect to the second is
+        # below 400, so a paid call to the first would be settled for a 307 and nothing else.
+        redirect_slashes=False,
     )
     app.state.settings = settings
     app.state.service = service
@@ -573,6 +596,11 @@ def create_app(
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
+        if exc.status_code == 405 and exc.headers:  # the router's: a route, but not this method
+            # The route, not the path's text: the router's "$" also matches "/v1/demand%0A".
+            if getattr(request.scope.get("route"), "path", None) != DEMAND_PATH:
+                return _wrong_method(request.method, exc.headers["Allow"], settings.public_base_url)
+            exc = HTTPException(status_code=404)  # as a GET without the token: not advertised
         if exc.status_code != 400:
             return await http_exception_handler(request, exc)
         # A body the framework could not parse: Starlette's form parser past one of its limits,
@@ -743,7 +771,7 @@ def create_app(
     async def feedback(body: CapabilityRequest) -> CapabilityAck:
         return demand.capability_request(body)
 
-    @app.get("/v1/demand", include_in_schema=False)
+    @app.get(DEMAND_PATH, include_in_schema=False)
     async def demand_report(request: Request) -> dict[str, Any]:
         token = settings.admin_token.get_secret_value() if settings.admin_token else ""
         given = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
@@ -773,6 +801,8 @@ def create_app(
         async def quantum_portfolio(body: PortfolioBody) -> PortfolioResult:
             return await service.quantum_portfolio(body.source(), body.options)
 
+    # After every paid route: _body_check and _form_check read app.routes here. One declared later
+    # is served and paywalled, but quoted for a body that can only fail.
     if pay is not None:
         from aimart_parquet.payments import carries_payment  # noqa: PLC0415 - loaded with pay
 
@@ -785,7 +815,10 @@ def create_app(
         # Added after the payment middleware, so it runs before it (and inside BodyLimit).
         app.add_middleware(FormPeekMiddleware, paths=form_paths, check=form_check)
 
-    app.mount("/", mcp_app)  # after every route: a "/" mount swallows anything declared later
+    # What no route takes: /mcp, and a 404 for the rest. It was a mount at "/", which matches
+    # every path in full, so a route asked for with the wrong method was that 404 too, and the
+    # router never got to its 405.
+    app.router.default = mcp_app
 
     app.add_middleware(InternalErrorMiddleware)
     app.add_middleware(

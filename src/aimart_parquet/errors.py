@@ -93,6 +93,11 @@ class InvalidRequest(AimartError):
     http_status = 400
 
 
+class MethodNotAllowed(AimartError):
+    code = "method_not_allowed"
+    http_status = 405
+
+
 class InputTooLarge(AimartError):
     code = "input_too_large"
     http_status = 413

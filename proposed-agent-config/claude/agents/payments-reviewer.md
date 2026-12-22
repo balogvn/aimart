@@ -31,7 +31,8 @@ is False` on MCP (`payments/mcp_gate.py`). Everything else must settle nothing.
 
 **Delivery without charge**
 - A paid route whose decorator path differs from its `pricing.OPERATIONS` row (the middleware
-  gates exact `(method, path)` pairs), or a route declared after `app.mount("/", ...)`.
+  gates exact `(method, path)` pairs), or a route declared after the payment
+  middleware is added (paywalled, but quoted without the body check).
 - An MCP tool whose `name=` differs from `Operation.tool` (the gate looks tools up by name and
   lets unknown tools through free), or a paid capability reachable through a free tool or a
   free endpoint (`/v1/verify`, the signed download link, `verify_provenance`).

@@ -200,7 +200,8 @@ Module docstrings explain the why; read the one you are about to change.
   `argument_checker` validates tool arguments before the gate quotes a price, and refuses an
   argument the tool does not declare (the SDK would drop it silently), except `filename`, which
   only names the input.
-- `api/`: `app.py` (`create_app`; routes, OpenAPI `x-payment-info`, middleware order;
+- `api/`: `app.py` (`create_app`; routes, OpenAPI `x-payment-info`, middleware order; the MCP
+  app is the router's `default`, given what no route takes, and `_wrong_method` types the 405;
   `_body_check` and `_form_check` refuse a request that can only fail before the 402;
   `InternalErrorMiddleware`, inside the body limit and outside the x402 middleware, makes any
   other exception the typed 500, never settled; `_upload_check` refuses an upload form part the
@@ -676,6 +677,17 @@ each test's docstring has the incident.
   MCP endpoint at broken spellings of its address (`/mcp&quot`, which a directory's health check
   sent every 7.5 hours on 2026-12-06), setting `path` and `raw_path` to /mcp before anything
   reads them, so the payment gate is the same.
+- **A mount that hid every wrong-method answer.** The MCP app was mounted at "/", which matches
+  every path in full, so the router never got to its 405: a GET of a paid route, from a browser
+  or a crawler, was the bare 404 of a page that does not exist (254 in a day, 2026-12-21). The
+  app is the router's `default` now, and the 405 is typed, with `Allow` and where the API is
+  described; `/v1/demand` stays a 404 to every method, told by the route that matched, not by
+  the path's text ("$" also matches "/v1/demand%0A"). Keep `redirect_slashes` off: the SDK
+  quotes "/v1/convert/", and a redirect is below 400, so a paid call would be settled for it.
+  The mount had kept the router from redirecting, but for one spelling its pattern did not
+  match: a paid "/v1/convert%0A/" was settled for a 307. The mount also turned a paid route
+  declared too late into a 404; now it is served, and quoted without the body check, so
+  declare it before the payment middleware is added (`integration/test_wrong_method.py`).
 - **A setting pasted with a line break.** The first Modal deploy's `AIMART_PAY_TO_EVM` ended
   with CR LF (pasted from a phone message). Python's `$` also matches before a final newline,
   so an address ending in a bare line feed passed `Settings` and would have been named as a
@@ -884,7 +896,10 @@ left), which can come during a settlement: whether money moved then is on the ch
 the logs hold no receipt for it. A rollback to 0.4.x drops the table at its next save (`_Saved`
 ignores unknown keys). A request refused before the payment layer sees it (the body limit's
 413, the rate limit's 429) is not counted here, nor an unpaid one refused before its quote:
-the other signals count what those were refused for. The SDK answers a v1 payment sent as
+the other signals count what those were refused for. Nor is a paid path with a slash at its end:
+the SDK quotes "/v1/convert/" and verifies a payment for it, but no route takes it, so it ends
+in an unsettled 404 (or, before the first real paid path starts the payment layer, in the SDK's
+500); on 2026-12-21 only our own smoke test asked for one. The SDK answers a v1 payment sent as
 PAYMENT-SIGNATURE with a 500 (it fails to read it), counted as `refused: x402_v1`. Accepted
 by design: a number of at most 4 digits is kept in a reason (`erc3009`, `permit2_2612` need it;
 so a $0.002 or $0.005 price, 2000 or 5000 units, can be), as is an address cut into words of at

@@ -306,6 +306,7 @@ quote (the route refuses a later bad one itself, after the payment is verified, 
 | `invalid_request` | 400 | fix the listed fields; send exactly one input |
 | `query_rejected` | 400 | send one read-only `SELECT` |
 | `artifact_not_found` | 404 | the artifact expired: convert again |
+| `method_not_allowed` | 405 | the address exists but takes another method, named in the `Allow` header: every paid route takes `POST`. Never charged |
 | `input_too_large` | 413 | something is over a limit, and the message says which (list below) |
 | `unsupported_format` | 415 | pass `options.format`, or convert to a supported format |
 | `invalid_input`, `schema_violation`, `fetch_failed`, `url_not_allowed`, `query_failed` | 422 | read `message` and `hint`. `url_not_allowed` means a URL that is not http(s), is malformed, uses a port other than 80, 443, 8080 or 8443, or reaches a private address |
