@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.2](https://github.com/balogvn/aimart/compare/v0.5.1...v0.5.2) (2026-12-22)
+
+
+### Bug fixes
+
+* **api:** answer a wrong method with 405 and where the API is described ([e7803cd](https://github.com/balogvn/aimart/commit/e7803cd08c1de911a63ca235d61ebfb3c349288a))
+* **api:** answer a wrong method with 405 and where the API is described ([c260037](https://github.com/balogvn/aimart/commit/c2600370aa9eb1092b34ffc43d0c6385ca5bcbe3))
+* **deps:** Bump the runtime group with 4 updates ([3a4057b](https://github.com/balogvn/aimart/commit/3a4057b8227726790751010463232645b78a788d))
+* **deps:** Bump the runtime group with 4 updates ([5e3a477](https://github.com/balogvn/aimart/commit/5e3a4773740c870f0ab6cbc22f353c0bd751d64b))
+* **docker:** Bump astral-sh/uv ([aec3dc9](https://github.com/balogvn/aimart/commit/aec3dc939b34a2527180f7db30309ce2b9e654f0))
+* **docker:** Bump astral-sh/uv from 0.13.13 to 0.13.15 in the docker-base-images group ([e594920](https://github.com/balogvn/aimart/commit/e5949203b31609dba20b4a47a57025b659aba6e7))
+* **docker:** upgrade shadow to 1:4.17.5-0+deb13u1 in the image (CVE-2026-150246) ([cb11573](https://github.com/balogvn/aimart/commit/cb1157397a9ff20c4d9ba5c582b9f23671b10be9))
+* **docker:** upgrade shadow to 1:4.17.5-0+deb13u1 in the image (CVE-2026-150246) ([5b1da11](https://github.com/balogvn/aimart/commit/5b1da11cbcdcf4399368d6cb1443e6724ba272f1))
+
 ## [0.5.1](https://github.com/balogvn/aimart/compare/v0.5.0...v0.5.1) (2026-12-13)
 
 
