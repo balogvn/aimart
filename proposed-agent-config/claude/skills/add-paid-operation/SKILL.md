@@ -33,8 +33,9 @@ card and the tool descriptions all derive from it. The failure modes this checkl
 4. **One implementation** in `src/aimart_parquet/service.py`. REST and MCP both call it. Raise
    `AimartError` subclasses for every failure: their `http_status` is >= 400, which is what
    cancels payment.
-5. **REST route** in `src/aimart_parquet/api/app.py`, declared before the `app.mount("/", ...)`
-   line (a `/` mount swallows anything declared after it). The decorator path must equal
+5. **REST route** in `src/aimart_parquet/api/app.py`, declared before the
+   `if pay is not None:` block of `create_app` (`_body_check` and `_form_check` read `app.routes`
+   there: a route declared later is paywalled, but quoted for a body that can only fail). The decorator path must equal
    `Operation.path` exactly.
 6. **MCP tool** in `src/aimart_parquet/mcp/server.py` with `name=` equal to `Operation.tool`,
    body wrapped in `_guard(...)` so errors become `isError` results, and the description ending
