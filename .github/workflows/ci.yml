@@ -181,17 +181,31 @@ jobs:
       # --no-emit-project: our own package is not on PyPI yet, and --strict would fail on it.
       # --disable-pip: audit exactly the locked, hashed set; never re-resolve.
       # pip-audit's version matches the one locked in the dev group.
+      #
+      # One exception, in both audits: GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940, published 2026-12-22,
+      # no fixed release yet). Dividing by -1 in Pillow's ImageMath can crash the process. Nothing
+      # we install imports ImageMath: pdfplumber brings Pillow in to draw pages, which AImart
+      # never asks it to do. The exception holds for 13.0.0 only, so it ends by itself when the
+      # pins move to another Pillow, and every other flaw still fails the job.
       - name: pip-audit
         run: |
           uv export --frozen --no-dev --all-extras --no-emit-project --format requirements-txt \
             --output-file "$RUNNER_TEMP/requirements.txt"
-          uvx pip-audit==2.10.1 --strict --disable-pip --progress-spinner off \
+          except=()
+          if grep -q '^pillow==13\.0\.0 ' "$RUNNER_TEMP/requirements.txt"; then
+            except=(--ignore-vuln GHSA-rr9w-vmjp-9cg9)
+          fi
+          uvx pip-audit==2.10.1 --strict --disable-pip --progress-spinner off "${except[@]}" \
             --requirement "$RUNNER_TEMP/requirements.txt"
       # The Apify Actor's image ships its own hashed pins, a .lock so Dependabot leaves them to
       # docs/apify.md's procedure: a known vulnerability in one shows here.
       - name: pip-audit (the Apify Actor's pins)
         run: |
-          uvx pip-audit==2.10.1 --strict --disable-pip --progress-spinner off \
+          except=()
+          if grep -q '^pillow==13\.0\.0 ' apify/requirements.lock; then
+            except=(--ignore-vuln GHSA-rr9w-vmjp-9cg9)
+          fi
+          uvx pip-audit==2.10.1 --strict --disable-pip --progress-spinner off "${except[@]}" \
             --requirement apify/requirements.lock
 
   container:
