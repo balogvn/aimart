@@ -315,3 +315,9 @@ required). `AIMART_BAZAAR_TAG` places a discovery tag in `accepts[].extra.tag`.
 `AIMART_PRICE_CONVERT`, `AIMART_PRICE_INSPECT`, `AIMART_PRICE_PREVIEW`,
 `AIMART_PRICE_QUERY`, `AIMART_PRICE_QUANTUM_COMPRESS` and `AIMART_PRICE_QUANTUM_PORTFOLIO`
 override prices. They must look like `$0.01`, with at most 6 decimals.
+
+## Prepaid credit
+
+A deployment can also sell credit that a person pays for once and their agent spends with a key,
+under the same rule: set aside, run, charge only on success. It is off by default, and the hosted
+service does not sell it. [Prepaid credit](credit.md) has the whole of it.

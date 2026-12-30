@@ -5,7 +5,8 @@ import logging
 import pytest
 from pydantic import ValidationError
 
-from aimart_parquet.demand import CapabilityRequest, DemandSignals, extension_of
+from aimart_parquet.credit.keys import new_key
+from aimart_parquet.demand import MAX_READ, CapabilityRequest, DemandSignals, extension_of
 
 
 @pytest.mark.parametrize(
@@ -60,6 +61,16 @@ def test_capability_requests_are_cleaned_bounded_and_acknowledged() -> None:
     snap = demand.snapshot()
     assert len(snap["capability_requests_recent"]) == snap["recent_limit"]  # bounded, and says so
     assert snap["capability_requests_total"] == snap["recent_limit"] + 6
+
+
+@pytest.mark.parametrize("read", [5, 29])
+def test_a_key_that_the_reading_cuts_in_two_is_not_kept(read: int) -> None:
+    """The formats an agent names can be any length, so only the start of each is read."""
+    demand = DemandSignals()
+    cut = " " * (MAX_READ - read) + new_key()
+    demand.capability_request(CapabilityRequest(task="a file", input_formats=[cut, "sav"]))
+    [rec] = demand.snapshot()["capability_requests_recent"]
+    assert rec["input_formats"] == ["sav"]
 
 
 def test_capability_request_rejects_oversized_or_unknown_fields() -> None:

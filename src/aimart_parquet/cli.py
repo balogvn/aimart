@@ -5,6 +5,8 @@ aimart-parquet mcp                # MCP over stdio, local files, free
 aimart-parquet convert data.sav   # one-off conversion, prints the report
 aimart-parquet convert data.sav --output-format csv   # and data.csv beside data.parquet
 aimart-parquet inspect out.parquet
+aimart-parquet credit give 5      # for the operator: free credit for someone who tests it
+aimart-parquet credit cancel <page address>   # stop a key that leaked, or was refunded
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -112,6 +115,63 @@ def _inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _key_named(pasted: str) -> str:
+    """The key that what was pasted names, as ``Ledger.cancel`` takes it: the hash of a key in it,
+    or the order in its page's address, however an app passed that on (in quotes, as a link, with
+    a query string or '%23' for '#')."""
+    from aimart_parquet.credit.keys import key_hash, key_in
+
+    key = key_in(pasted)
+    if key is not None:
+        return key_hash(key)
+    _, _, after = pasted.lower().rpartition("/credit/")
+    order = re.search(r"(?<![0-9a-z])[0-9a-f]{32}(?![0-9a-z])", after)
+    return order[0] if order else pasted
+
+
+def _credit(args: argparse.Namespace) -> int:
+    """The operator's side of prepaid credit, on the credit books ``AIMART_CREDIT_DB`` names."""
+    import secrets
+    import time
+
+    from aimart_parquet.config import Settings, get_settings
+    from aimart_parquet.credit.keys import key_hash, new_key
+    from aimart_parquet.credit.ledger import Ledger
+    from aimart_parquet.payments.pricing import usd
+
+    settings = get_settings()
+    if settings.credit_db is None or not settings.credit_db.exists():
+        print("There are no credit books: set AIMART_CREDIT_DB to their file.", file=sys.stderr)
+        return 2
+    here = Settings.model_fields["public_base_url"].default
+    if args.action == "give" and settings.public_base_url == here:
+        print(
+            "Set AIMART_PUBLIC_BASE_URL to the service's address: the link to send needs it.",
+            file=sys.stderr,
+        )
+        return 2
+    ledger, now = Ledger(settings.credit_db), int(time.time())
+    try:
+        if args.action == "give":
+            order_id, key = secrets.token_hex(16), new_key()
+            ledger.give(order_id, key_hash(key), args.dollars * 10**6, now)
+            print(f"${args.dollars} of free credit. Send this link to the person privately:")
+            print(f"{settings.public_base_url}/credit/{order_id}#{key}")
+        else:
+            left = ledger.cancel(_key_named(args.order), now)
+            if left is None:
+                print(
+                    "There is no such order or key. Paste the payment page's address, or the key.",
+                    file=sys.stderr,
+                )
+                return 2
+            print(f"Cancelled: its key no longer works. {usd(left)} of credit was left on it.")
+            print("If a payment link is still open for it, close that at Moove.")
+    finally:
+        ledger.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aimart-parquet", description="Messy data in, clean Parquet out."
@@ -147,6 +207,16 @@ def main(argv: list[str] | None = None) -> int:
     inspect = sub.add_parser("inspect", help="Describe a Parquet file without reading rows.")
     inspect.add_argument("file")
     inspect.set_defaults(func=_inspect)
+
+    credit = sub.add_parser("credit", help="For the operator: give credit away, or cancel a key.")
+    actions = credit.add_subparsers(dest="action", required=True)
+    give = actions.add_parser("give", help="Make a new key with free credit, and print its page.")
+    give.add_argument("dollars", type=int, choices=range(1, 21), metavar="DOLLARS (1 to 20)")
+    cancel = actions.add_parser("cancel", help="Stop the key an order belongs to.")
+    cancel.add_argument(
+        "order", help="Its page's address, the order id in it (/credit/<id>), or the key itself."
+    )
+    credit.set_defaults(func=_credit)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

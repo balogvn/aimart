@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import logging
 import math
@@ -18,7 +19,7 @@ import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from tempfile import SpooledTemporaryFile
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import quote, unquote_plus
 
 import anyio
@@ -617,8 +618,11 @@ def _replay(body: UploadFile, size: int, receive: Receive, *, more: bool) -> Rec
     return replay
 
 
-def _read_message(raw: bytes) -> tuple[Refusal | None, str | None]:
-    """Why an MCP message is not given to the SDK, or None, and the tool it pays for, or None.
+def _read_message(
+    raw: bytes, by_credit: Callable[[str, dict[str, Any]], bool] = lambda _tool, _arguments: False
+) -> tuple[Refusal | None, str | None]:
+    """Why an MCP message is not given to the SDK, or None, and the tool it pays for, or None:
+    with the payment in its ``_meta``, or ``by_credit``, which is asked of a tool's arguments.
 
     It is no message, holds a number longer than any field takes, or too much text
     (``text_refusal``). A tool call's arguments may hold what a REST body may, their
@@ -642,7 +646,9 @@ def _read_message(raw: bytes) -> tuple[Refusal | None, str | None]:
         if isinstance(tool, str) and isinstance(params.get("arguments"), dict):
             arguments = params.pop("arguments")
             message = {**message, "params": params}
-        if isinstance(tool, str) and isinstance(meta, dict) and meta.get(PAYMENT_META_KEY):
+        signed = isinstance(meta, dict) and meta.get(PAYMENT_META_KEY)
+        given = arguments if isinstance(arguments, dict) else {}
+        if isinstance(tool, str) and (signed or by_credit(tool, given)):
             pays_for = tool
     refusal = text_refusal(message, around_call=True)
     if refusal is not None or not isinstance(arguments, dict):
@@ -664,11 +670,19 @@ def _long_number(exc: LongNumber) -> Refusal:
 
 class MessageLimit:
     """Refuse an MCP message the SDK should not be given (``_read_message``), or that pays and
-    gets no place (``WholeBodyMiddleware``)."""
+    gets no place (``WholeBodyMiddleware``).
 
-    def __init__(self, app: ASGIApp, unserved: Callable[[str, str], None] | None = None) -> None:
+    ``by_credit`` says whether a request calls a tool, with these arguments, on prepaid credit."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        unserved: Callable[[str, str], None] | None = None,
+        by_credit: Callable[[Scope, str, dict[str, Any]], bool] | None = None,
+    ) -> None:
         self.app = app
         self.unserved = unserved
+        self.by_credit = by_credit or (lambda _scope, _tool, _arguments: False)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         pieces: list[bytes] = []
@@ -679,7 +693,7 @@ class MessageLimit:
             more = message.get("more_body", False)
         raw = b"".join(pieces)
         pieces.clear()
-        refusal, pays_for = _read_message(raw)
+        refusal, pays_for = _read_message(raw, functools.partial(self.by_credit, scope))
         place: _Place | None = scope.get(PLACE)
         if refusal is None and pays_for and place is not None:
             refusal = await place.take()

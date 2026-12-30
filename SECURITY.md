@@ -26,7 +26,9 @@ AImart Parquet is a public, paid, anonymous service. Anyone with a wallet can:
 2. make the server **fetch a URL** of their choosing;
 3. run **their own SQL** against the converted data;
 4. send **payment payloads** that may be malformed, replayed, underpriced, or aimed at the
-   wrong network or asset.
+   wrong network or asset;
+5. where a deployment sells [prepaid credit](docs/credit.md) (the hosted service does not), guess
+   **credit keys**, or forge the messages that say a payment arrived.
 
 What we protect, in priority order:
 
@@ -57,6 +59,24 @@ injection hidden inside cell values. Treat converted data as untrusted input in 
   scripts that could spend mainnet USDC refuse to run without a typed confirmation sentence.
 - `scripts/smoke.py` decodes a live deployment's 402 challenges and checks the price, `payTo`,
   network and USDC contract against independent expectations.
+
+### Prepaid credit: off by default, and not live
+
+- **Only Moove can say that money arrived.** `POST /v1/credit/moove` is public, and counts only
+  what carries Moove's HMAC-SHA256 signature over its exact bytes, less than 5 minutes old,
+  compared in constant time. Repeats change nothing, and only USDC on Base becomes credit.
+- **A credit key is 130 random bits, and whoever has it can spend the credit.** Only its SHA-256
+  is stored. It is taken out of every log line and of what agents write to the operator, and the
+  payment page carries it after the `#` of its address, which a browser does not send. The
+  operator can stop one that leaked (`aimart-parquet credit cancel`).
+- **Moove's API key can make and read payment links, and move nothing** (a Receive Agent's: never
+  use a key of another kind). Whoever has the webhook secret can forge payments, which is free
+  credit: replace it at Moove at once if it leaks.
+- Only the service's user can read the books: an SQLite file, and two more beside it while the
+  service runs. They hold no key, and nothing about who paid but the id of the payment's
+  transaction. Every change is one transaction, so calls that run at once cannot spend the same
+  credit.
+- 5 payment links a minute for each caller, 20 in all, and no more for a key with 20 open.
 
 ### URL fetching: SSRF guard at connect time
 
@@ -173,7 +193,8 @@ If `AIMART_SIGNING_KEY_MLDSA` is unset, the key is ephemeral and the server logs
 Production secrets live in **Google Secret Manager** and are injected into Cloud Run as
 environment variables (see [deploy/README.md](deploy/README.md)): `AIMART_SIGNING_KEY_MLDSA`
 and `AIMART_SIGNING_SECRET`, plus `AIMART_ADMIN_TOKEN` if the operator switches on the demand
-report. Receive addresses are not secrets. The
+report, and `AIMART_MOOVE_API_KEY` and `AIMART_MOOVE_WEBHOOK_SECRET` where prepaid credit is sold.
+Receive addresses are not secrets. The
 repository ignores `.env*` (except `.env.example`), `.wallets/`, `.local/`, `*.pem` and
 `*.key`. The Docker build context is an allow-list, so none of them can reach an image layer.
 Check a deployed secret by its length, never by printing it. Payment payloads are never

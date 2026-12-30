@@ -10,12 +10,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
+import hmac
 import io
 import json
 import struct
+import time
+import uuid
 import zipfile
 import zlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -175,6 +180,156 @@ def wire_facilitator(
     return WireFacilitator()
 
 
+# ---------------------------------------------------------------------------------- moove
+# Built here, never written out: a literal shaped like a live key fails the secret scanners.
+MOOVE_KEY = "-".join(("test", "receive", "agent", "key"))
+MOOVE_SECRET = "whsec" + "_" + "5e" * 16
+SELLER = "Ada Seller"
+SELLER_CONTACT = "ada@seller.test"
+
+
+@dataclass
+class FakeMoove:
+    """Moove's payment-link API as its documentation describes it (read 2026-12-29), behind the
+    service's own client: only the socket is replaced. ``pay`` is the person paying a link, and
+    returns the webhooks that one payment sends. Flip the attributes to script a failure.
+    """
+
+    token: str = USDC_BASE_MAINNET  # the account's default wallet: what its links settle in
+    chain: str = "8453"
+    status: int = 200  # what the API answers with; anything else is an error
+    error: Exception | None = None  # raised by the socket
+    changed: dict[str, Any] = field(default_factory=dict)  # over the fields of a link read back
+    links: list[dict[str, Any]] = field(default_factory=list)  # oldest first
+    requests: list[httpx.Request] = field(default_factory=list)
+    now: Any = time.time
+
+    def client(self) -> Any:  # Moove
+        from aimart_parquet.credit.moove import API, Moove
+
+        transport = httpx.MockTransport(self._answer)
+        return Moove(MOOVE_KEY, http=httpx.AsyncClient(base_url=API, transport=transport))
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.error is not None:
+            raise self.error
+        if self.status != 200:
+            return self._refuse(self.status, "SOMETHING_WENT_WRONG")
+        one = request.url.path.removeprefix("/v1/payment-link").strip("/")
+        if one:  # the one endpoint that takes no key
+            link = next((link for link in self.links if link["id"] == one), None)
+            if link is None:
+                return self._refuse(404, "CANNOT_FIND_PAYMENT_LINK")
+            return httpx.Response(200, json={**link, **self.changed})
+        if request.headers.get("x-api-key") != MOOVE_KEY:
+            return self._refuse(401, "INVALID_API_KEY")
+        return self._create(request) if request.method == "POST" else self._list(request)
+
+    def _refuse(self, status: int, code: str) -> httpx.Response:
+        said = f"words that hold {MOOVE_KEY}"
+        return httpx.Response(status, json={"errors": [{"message": said, "code": code}]})
+
+    def _create(self, request: httpx.Request) -> httpx.Response:
+        asked = json.loads(request.content)
+        link_id = str(uuid.uuid4())
+        self.links.append(
+            {
+                "id": link_id,
+                "url": f"https://moove.xyz/@ada/pay/{link_id}",
+                "toAmount": asked["toAmount"],
+                "description": asked["description"],
+                "maxUsage": asked["maxUsage"],
+                "expirationDate": asked["expirationDate"],
+                "dateCreated": f"{datetime.fromtimestamp(self.now(), UTC):%Y-%m-%dT%H:%M:%SZ}",
+                "status": "active",
+                "receivedAmount": None,
+                "token": {
+                    "address": self.token,
+                    "decimals": 6,
+                    "symbol": "USDC",
+                    "chain": {"id": self.chain},
+                },
+            }
+        )
+        return httpx.Response(201, json={"id": link_id, "url": self.links[-1]["url"]})
+
+    def _list(self, request: httpx.Request) -> httpx.Response:
+        status, offset = request.url.params["status"], int(request.url.params["offset"])
+        links = [link for link in reversed(self.links) if link["status"] == status]
+        more = offset + 10 < len(links)
+        return httpx.Response(
+            200,
+            json={
+                "data": links[offset : offset + 10],
+                "limit": 10,
+                "offset": offset,
+                "nextOffset": offset + 10 if more else None,
+            },
+        )
+
+    def pay(self, link_id: str | None = None, amount: str | None = None) -> list[bytes]:
+        """A person pays a link (the newest) once: the two webhooks that sends, as raw bodies."""
+        link = self.links[-1] if link_id is None else self._link(link_id)
+        link["receivedAmount"] = amount or link["toAmount"]
+        link["status"] = "completed"
+        data = {
+            "paymentLinkId": link["id"],
+            "status": "completed",
+            "amount": link["toAmount"],
+            "receivedAmount": link["receivedAmount"],
+            "currentUsage": 1,
+            "maxUsage": link["maxUsage"],
+            "chainId": link["token"]["chain"]["id"],
+            "tokenAddress": link["token"]["address"].lower(),
+            "description": link["description"],
+        }
+        paid = {
+            "id": str(uuid.uuid4()),
+            "status": "succeeded",
+            "amount": link["receivedAmount"],
+            "tokenAddress": data["tokenAddress"],
+            "chainId": data["chainId"],
+            "sourceTransaction": TX_HASH,
+            "dateCreated": link["dateCreated"],
+        }
+        return [
+            self._event("payment_link.transaction.succeeded", {**data, "transaction": paid}),
+            self._event("payment_link.completed", data),
+        ]
+
+    def _link(self, link_id: str) -> dict[str, Any]:
+        return next(link for link in self.links if link["id"] == link_id)
+
+    def _event(self, kind: str, data: dict[str, Any]) -> bytes:
+        created = f"{datetime.fromtimestamp(self.now(), UTC):%Y-%m-%dT%H:%M:%SZ}"
+        event = {"id": str(uuid.uuid4()), "type": kind, "createdAt": created, "data": data}
+        return json.dumps(event).encode()
+
+    def signed(self, body: bytes, *, secret: str = MOOVE_SECRET, at: int | None = None) -> Any:
+        """The headers Moove sends with a webhook, computed from its documentation alone."""
+        sent = str(int(self.now()) if at is None else at)
+        digest = hmac.new(secret.encode(), f"{sent}.".encode() + body, hashlib.sha256).hexdigest()
+        return {
+            "Moove-Signature": f"v1={digest}",
+            "Moove-Timestamp": sent,
+            "Moove-Event-Id": str(uuid.uuid4()),
+            "Content-Type": "application/json",
+        }
+
+
+def credit_settings(folder: Path) -> dict[str, Any]:
+    """What turns prepaid credit on, over ``make_settings``'s defaults."""
+    return {
+        "network_mode": "mainnet",
+        "moove_api_key": MOOVE_KEY,
+        "moove_webhook_secret": MOOVE_SECRET,
+        "credit_db": folder / "credit" / "books.sqlite3",
+        "credit_seller_name": SELLER,
+        "credit_seller_contact": SELLER_CONTACT,
+    }
+
+
 # ---------------------------------------------------------------------------------- wire
 def decode_b64_json(value: str) -> dict[str, Any]:
     """Decode a base64 JSON header exactly as a client would — no SDK helpers in between."""
@@ -213,7 +368,7 @@ def b64(data: bytes) -> str:
     return base64.b64encode(data).decode()
 
 
-def paying_client(wallet_key: str = PAYER_KEY) -> x402Client:
+def paying_client(wallet_key: str = PAYER_KEY, *, network: str = BASE_SEPOLIA) -> x402Client:
     import eth_account
     from x402 import x402Client
     from x402.mechanisms.evm import EthAccountSigner
@@ -221,7 +376,7 @@ def paying_client(wallet_key: str = PAYER_KEY) -> x402Client:
 
     account = eth_account.Account.from_key(wallet_key)
     client = x402Client()
-    client.register(BASE_SEPOLIA, ExactEvmClientScheme(EthAccountSigner(account)))
+    client.register(network, ExactEvmClientScheme(EthAccountSigner(account)))
     return client
 
 
@@ -244,10 +399,12 @@ async def running_app(
     paid: bool = True,
     client: x402Client | None = None,
     facilitators: Sequence[Any] | None = None,
+    moove: FakeMoove | None = None,
 ) -> AsyncIterator[AppHarness]:
     """Build the real ASGI app, run its lifespan, and hand back unpaid + paying clients.
 
     ``facilitators`` is the whole configured list, in order, when a test needs more than one.
+    ``moove`` answers for Moove, where the settings sell prepaid credit (``credit_settings``).
     """
     from x402.http.clients.httpx import x402AsyncTransport
 
@@ -260,7 +417,7 @@ async def running_app(
             facilitator = facilitator or FakeFacilitator()
             facilitators = [facilitator]
         payments = Payments(settings, list(facilitators))
-        app = create_app(settings, payments=payments)
+        app = create_app(settings, payments=payments, moove=moove.client() if moove else None)
     else:
         app = create_app(settings, payments=False)
     async with app.router.lifespan_context(app):

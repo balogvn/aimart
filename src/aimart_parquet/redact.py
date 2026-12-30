@@ -9,13 +9,15 @@ this service's CDP credentials: the JWT it was sent (``Authorization: Bearer``, 
 120 s for one CDP endpoint, settle's included) and the key ID that JWT names.
 
 ``redact`` takes those out of any text: "Bearer <token>", anything shaped like a JWT, whole or
-cut short by a length cap, and what ``keep_out`` was given (``CdpAuth`` gives it the key ID).
+cut short by a length cap, a prepaid credit key ('aic_...', a caller's own), and what
+``keep_out`` was given (``CdpAuth`` gives it the key ID).
 The key's secret is never sent, only signatures made with it, so no facilitator can quote it:
 it is not kept anywhere to be searched for. Reason codes ("insufficient_funds") come through
 unchanged: the demand report counts them. It is applied where facilitator text comes in
 (``payments._Answered``, which passes every verify and settle answer and error to the SDK, and
-``payments/settle.py``, before its length caps), and to every log line (``logs.py``), which
-also covers what the SDK logs itself.
+``payments/settle.py``, before its length caps), to every log line (``logs.py``), which
+also covers what the SDK logs itself, and to what an agent tells the operator in its own words
+(``demand._clean``).
 """
 
 from __future__ import annotations
@@ -47,7 +49,9 @@ _STARTS = r"(?:(?<![A-Za-z0-9])|(?<=\\[bfnrt])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A
 # be a word ("Bearer token required").
 _CREDENTIAL = re.compile(
     rf"{_WHOLE_JWT}"
-    rf"|{_STARTS}(?:(?i:bearer)(?:\s+|%20|\+)(?:{_JWT}|[\w.~+/-]{{16,}}=*)|{_JWT})",
+    rf"|{_STARTS}(?:(?i:bearer)(?:\s+|%20|\+)(?:{_JWT}|[\w.~+/-]{{16,}}=*)|{_JWT})"
+    # A prepaid credit key (credit/keys.py): whoever has it can spend what is on it.
+    r"|(?i:aic_[a-z2-7]{26})",
     re.ASCII,
 )
 

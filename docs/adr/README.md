@@ -16,6 +16,7 @@ a decision, write a new record that supersedes the old one, and set the old one'
 | [0007](0007-artifact-references-not-bytes.md) | Return artifact references, not file bytes | accepted |
 | [0008](0008-quantum-tier-honesty.md) | Quantum tier: simulator disclosed, classical baseline always | accepted |
 | [0009](0009-post-quantum-provenance.md) | ML-DSA-65 provenance signatures on every hosted artifact | accepted |
+| [0010](0010-prepaid-credit-through-moove.md) | Prepaid credit, paid through Moove links, for agents without a wallet | accepted for a first version; not live |
 
 New record: copy the structure of an existing one, take the next number, and add it to this
 table.

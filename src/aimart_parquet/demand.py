@@ -21,7 +21,8 @@ host keeps, and the counters behind ``GET /v1/demand``):
 * ``capability_request``: an agent says, in its own words, what it needed and what it would
   pay, through the free ``request_capability`` tool or ``POST /v1/feedback``.
 * ``payment``: what became of each request to a paid REST route or MCP tool (``OUTCOMES``):
-  quoted, refused and why, not charged and why, settlement failed and why, settled. A reason is
+  quoted, refused and why, not charged and why, settlement failed and why, settled, or paid
+  with prepaid credit. A reason is
   kept only as a code ('insufficient_funds'), else "(other)" (``payment_reason``): never the
   payment or the payer, and a reason that holds an unbroken address, key or transaction hash,
   or an amount of 5 or more digits, is "(other)". Without it, a quiet week could
@@ -67,6 +68,7 @@ import logging
 import os
 import re
 import secrets
+import string
 import tempfile
 import threading
 import time
@@ -75,6 +77,8 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from aimart_parquet.redact import redact
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -120,12 +124,22 @@ _DAY_S = 86_400
 # key; the last three name a reason after ": " ('refused: insufficient_funds').
 QUOTED = "quoted"  # sent no payment: answered with the price (REST 402, MCP PaymentRequired)
 SETTLED = "settled"  # paid: the facilitator settled it
+CREDIT = "paid with credit"  # paid: charged to prepaid credit (credit/)
 UNAVAILABLE = "unavailable"  # no facilitator could quote or verify (503): nothing charged
 INTERRUPTED = "interrupted"  # cut short by a cancellation (the caller left): result withheld
 REFUSED = "refused"  # a payment came and was refused before the work: nothing charged
 NOT_CHARGED = "not charged"  # a payment came, but the call failed or was invalid: not settled
 SETTLE_FAILED = "settle failed"  # the work ran and its settlement failed: its result withheld
-OUTCOMES = (QUOTED, SETTLED, UNAVAILABLE, INTERRUPTED, REFUSED, NOT_CHARGED, SETTLE_FAILED)
+OUTCOMES = (
+    QUOTED,
+    SETTLED,
+    CREDIT,
+    UNAVAILABLE,
+    INTERRUPTED,
+    REFUSED,
+    NOT_CHARGED,
+    SETTLE_FAILED,
+)
 _REASONED = (REFUSED, NOT_CHARGED, SETTLE_FAILED)
 # A reason's shape: x402's codes, the facilitators' and the service's own fit it (the longest
 # is 85 characters, the longest word 13, the most digits in a word 4: 'eip2612', '2612'), and
@@ -197,9 +211,13 @@ class CapabilityAck(BaseModel):
 
 
 def _clean(text: str | None, limit: int) -> str | None:
+    """An agent's own words as kept: a credit key among them is taken out (``redact``), before
+    the cut, which could leave most of one."""
     if text is None:
         return None
-    return _CONTROL.sub(" ", text[:MAX_READ]).strip()[:limit] or None
+    if len(text) > MAX_READ:  # the word this cuts in two may be a key: it goes whole
+        text = text[:MAX_READ].rstrip(string.ascii_letters + string.digits + "_-")
+    return redact(_CONTROL.sub(" ", text)).strip()[:limit] or None
 
 
 def extension_of(filename: str | None) -> str:
@@ -213,8 +231,11 @@ def extension_of(filename: str | None) -> str:
 
 
 def argument_name(name: object) -> str:
-    """A refused argument's name as recorded: itself when it looks like a name, else OTHER."""
-    return name if isinstance(name, str) and _NAME.fullmatch(name) else OTHER
+    """A refused argument's name as recorded: itself when it looks like a name, else OTHER.
+    A credit key looks like one too, sent as {"aic_...": ...}: it is OTHER."""
+    if not isinstance(name, str) or not _NAME.fullmatch(name) or redact(name) != name:
+        return OTHER
+    return name
 
 
 def format_value(value: object, offered: Collection[str] = ()) -> str:
