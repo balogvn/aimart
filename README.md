@@ -333,9 +333,9 @@ a `code`, a `message` and a `hint`. A call that can only fail, decided from the 
 is refused before any price is quoted: a body or arguments that fail the schema, not exactly one
 input, `content_base64` that decodes to no file (or, for inspect, preview and query, to no
 Parquet file), an upload whose file part is empty, an MCP argument the tool does not take, a
-body field sent in the query string, a URL that can never be fetched, or SQL of up to 256
-characters that is not one `SELECT` (400 `invalid_request`, 422 `invalid_input`, 422
-`url_not_allowed` or 400 `query_rejected`, or an MCP error result; the full list is in the
+body field sent in the query string, a URL that can never be fetched, or SQL that plainly is not
+one `SELECT` (400 `invalid_request`, 422 `invalid_input`, 422 `url_not_allowed` or 400
+`query_rejected`, or an MCP error result; the full list is in the
 [agents guide](docs/agents-guide.md#6-handle-errors)). The defaults, which an operator can change:
 
 | limit | default | setting | over it |

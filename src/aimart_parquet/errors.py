@@ -21,12 +21,37 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     import os
 
+    from pydantic import ValidationError
+
 # A quoted absolute path, as DuckDB ("...") and Arrow ('...') put them in error messages.
 _QUOTED_PATH = re.compile(r"""(["'])/[^"']*\1""")
 # A bare absolute path of two parts or more, as in pyarrow's FileNotFoundError ("/tmp/x/inline").
 # The lookbehind keeps ratios and dates ("3/4", "N/A", "12/31/2025"), and what follows a
 # directory already replaced ("<tmp>/inputs/t0.parquet"), as they are.
 _BARE_PATH = re.compile(r"(?<![\w.~/>-])/[\w.-]+(?:/[\w.-]*)+")
+
+
+_MAX_TEXT = 10_000  # characters of an error message
+_MAX_PROBLEMS = 30  # of a validation error that are written out
+
+
+def shortened(text: str) -> str:
+    """An error's text, cut where nobody reads on: pydantic writes three lines per problem."""
+    return text if len(text) <= _MAX_TEXT else f"{text[:_MAX_TEXT]}\n[cut here: it goes on]"
+
+
+def problems_of(exc: ValidationError) -> str:
+    """What a pydantic error says: which fields it refuses and why. Not what they held, which is
+    the caller's data."""
+    count = exc.error_count()
+    lines = [f"{count} validation error{'' if count == 1 else 's'} for {exc.title}"]
+    listed = exc.errors(include_url=False, include_context=False, include_input=False)
+    for problem in listed[:_MAX_PROBLEMS]:
+        lines.append(".".join(str(part) for part in problem["loc"]))
+        lines.append(f"  {problem['msg']} [type={problem['type']}]")
+    if count > _MAX_PROBLEMS:
+        lines.append(f"and {count - _MAX_PROBLEMS:,} more")
+    return shortened("\n".join(lines))
 
 
 def without_paths(exc: BaseException | str, *directories: str | os.PathLike[str]) -> str:

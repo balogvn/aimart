@@ -263,7 +263,7 @@ FAILING_CALLS = [
     ("preview_parquet", {"artifact_id": UNKNOWN_ARTIFACT}, "artifact_not_found"),
     (
         "query_parquet",
-        {"artifact_id": "ARTIFACT", "sql": "DELETE FROM data -- " + "x" * 300},
+        {"artifact_id": "ARTIFACT", "sql": "SELECT * FROM data WHERE"},
         "query_rejected",
     ),
     ("query_parquet", {"artifact_id": UNKNOWN_ARTIFACT, "sql": "SELECT 1"}, "artifact_not_found"),

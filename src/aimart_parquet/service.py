@@ -60,7 +60,7 @@ from aimart_parquet.engine.models import (
     ValueLabelMode,
     export_format,
 )
-from aimart_parquet.engine.tabular import OutputFormat, preview, query, validate_select
+from aimart_parquet.engine.tabular import OutputFormat, preview, query, refuse_other_statements
 from aimart_parquet.errors import (
     AimartError,
     Busy,
@@ -101,12 +101,6 @@ log = logging.getLogger("aimart")
 _QUEUE_FACTOR = 4  # callers allowed to wait per worker slot before we answer "busy"
 MAX_QUERY_TABLES = 8
 TABLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
-# SQL longer than this is not parsed before the quote, only where the query runs (in the job's
-# child process, with a deadline). DuckDB's parser holds the GIL and is cubic on runs of '+'
-# and '-': 1,600 characters took 1.3 s, and the 20,000 the schema allows would stall the API
-# process for most of an hour. At 256 the worst found is ~7 ms, under what parsing the JSON
-# body of a large request already costs.
-PRECHECK_SQL_CHARS = 256
 
 
 def _not_parquet(raw: bytes) -> str | None:
@@ -510,14 +504,18 @@ class Service:
             )
 
     def check_query(self, tables: Mapping[str, SourceRef], sql: str) -> None:
-        """The table map ``query`` takes, each table's input, and the SQL (when short)."""
+        """The table map ``query`` takes, each table's input, and what the SQL plainly is.
+
+        The SQL is parsed only where the query runs, in the job's child process with its deadline
+        and memory cap: DuckDB's parser holds the GIL and is cubic on runs of '+' and '-' (1,600
+        characters took 1.3 s).
+        """
         self.check_tables(tables)
         inline = {
             name: self.check_input(ref, table=None if name == "data" else name)
             for name, ref in tables.items()
         }
-        if len(sql) <= PRECHECK_SQL_CHARS:
-            validate_select(sql)  # the engine's own rule: one read-only SELECT
+        refuse_other_statements(sql)
         for name, raw in inline.items():  # then, as the engine does, each table is opened
             if raw is not None and _not_parquet(raw) is not None:
                 raise InvalidInput(

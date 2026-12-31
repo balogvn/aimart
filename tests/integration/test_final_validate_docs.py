@@ -9,7 +9,6 @@ numbers the docs state (the SQL length parsed before the quote, the queue wait) 
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,9 +16,18 @@ import pytest
 
 import aimart_testkit as kit
 from aimart_parquet.api.app import JSON_BODY_LIMIT
+from aimart_parquet.api.middleware import (
+    MAX_ENVELOPE,
+    MAX_ENVELOPE_VALUES,
+    MAX_INT_DIGITS,
+    MAX_JSON_ITEMS,
+    MAX_NAME,
+    MAX_TEXT,
+    SMALL_BODY_LIMIT,
+)
 from aimart_parquet.config import Settings
+from aimart_parquet.engine import tabular
 from aimart_parquet.engine.models import ConvertOptions
-from aimart_parquet.service import PRECHECK_SQL_CHARS
 from aimart_parquet.sources import ALLOWED_PORTS
 
 if TYPE_CHECKING:
@@ -189,9 +197,9 @@ MESSAGES: list[tuple[str, dict[str, Any], int, str, str]] = [
 # Bodies JSON cannot be read from, and the one problem the guide quotes for each.
 UNREADABLE: list[tuple[bytes, str]] = [
     (b'{"artifact_id": ', "JSON decode error"),
-    (b"[" * 100_000 + b"]" * 100_000, "JSON nested too deeply"),
+    (b"[" * 20_000 + b"]" * 20_000, "JSON nested too deeply"),
     ('{"artifact_id": "caf\xe9"}'.encode("latin-1"), "JSON body is not valid UTF-8"),
-    (b'{"limit": ' + b"1" * 5000 + b"}", "JSON integer longer than 4300 digits"),
+    (b'{"limit": ' + b"1" * 5000 + b"}", "JSON integer longer than 100 digits"),
 ]
 # (path, body, the field-level problem the guide quotes, after pydantic's "Value error, ")
 PROBLEMS: list[tuple[str, dict[str, Any], str]] = [
@@ -300,6 +308,14 @@ async def test_the_guide_quotes_the_upload_form_refusal(paid_app: kit.AppHarness
     assert f'"{message}"' in GUIDE
 
 
+async def test_the_guide_quotes_the_refusal_of_a_forms_charset(paid_app: kit.AppHarness) -> None:
+    form = b'--b\r\nContent-Disposition: form-data; name="options"\r\n\r\n{}\r\n--b--\r\n'
+    named = {"content-type": "multipart/form-data; boundary=b; charset=koi8-r"}
+    r = await paid_app.http.post("/v1/convert/upload", content=form, headers=named)
+    [got] = _refused(r, 400, "invalid_request")["details"]["problems"]
+    assert f'has the problem "{got["problem"]}"' in GUIDE
+
+
 @pytest.mark.parametrize(
     ("data", "message", "hint"),
     [
@@ -333,8 +349,6 @@ async def test_the_guide_quotes_the_upload_form_part_refusals(
 
 
 def test_the_docs_state_the_limits_the_code_applies() -> None:
-    for text in (GUIDE, README):
-        assert f"SQL of up to {PRECHECK_SQL_CHARS} characters" in text
     # This compared both texts with a fixed queue_wait_s (10 s). The wait is now what the
     # payment window leaves each operation (Settings.queue_wait_for), so each is compared.
     s = Settings()
@@ -347,8 +361,20 @@ def test_the_docs_state_the_limits_the_code_applies() -> None:
     assert (
         f"a call waits for a free one as long as its payment window leaves it ({waits})" in README
     )
-    assert f"{sys.get_int_max_str_digits()} digits" in GUIDE
-    assert f"the request body may be {JSON_BODY_LIMIT // 2**20} MB" in GUIDE
+    for word in tabular._SELECTS:
+        assert f"`{word.upper()}`" in GUIDE
+    assert f"{MAX_INT_DIGITS} digits" in GUIDE
+    assert (
+        f"the request body may be {JSON_BODY_LIMIT // 2**20} MB, with at most "
+        f"{MAX_JSON_ITEMS:,} commas and brackets" in GUIDE
+    )
+    assert f"`/v1/verify` and `/v1/feedback` take {SMALL_BODY_LIMIT // 1024} KB." in GUIDE
+    beside = (
+        f"Beside `content_base64` a body holds at most {MAX_TEXT // 2**20} MB of names and texts, "
+        f"each name at most {MAX_NAME} characters, and an MCP message at most "
+        f"{MAX_ENVELOPE // 1024} KB, or {MAX_ENVELOPE_VALUES:,} values, beside its tool's arguments."
+    )
+    assert beside in GUIDE
     longest = ConvertOptions.model_json_schema()["properties"]["encoding"]["anyOf"][0]["maxLength"]
     assert f"longer than {longest} characters" in GUIDE
     fetch = f"{Settings().fetch_timeout_s:g} s of downloading for all of a call's `url` inputs"

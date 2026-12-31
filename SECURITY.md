@@ -114,8 +114,14 @@ interrupts DuckDB at the deadline, and file paths are scrubbed from error messag
 
 ### HTTP surface
 
-- Body limits: 16 MB for JSON and MCP requests, and the input cap plus 1 MB for multipart
-  uploads. These are enforced while streaming, whether or not `Content-Length` is declared.
+- Body limits: 16 MB for JSON and MCP requests, 64 KB for the free `/v1/verify` and
+  `/v1/feedback`, and the input cap plus 1 MB for multipart uploads. These are enforced while
+  streaming, whether or not `Content-Length` is declared.
+- Limits on what a JSON or MCP body holds: 25,000 commas and brackets, names of 256 characters,
+  whole numbers of 100 digits, and 1 MB of names and texts beside `content_base64` (in an MCP
+  message, 256 KB or 1,000 values beside the tool's arguments). They apply before anything is
+  quoted, run or charged for; over REST, names, texts and numbers are checked on the paid
+  routes, when payments are on.
 - Rate limit: a per-client token bucket (`AIMART_RATE_LIMIT_PER_MINUTE`, 120 by default),
   held in a bounded LRU so a flood of IPs cannot grow memory. Behind a proxy,
   `AIMART_TRUST_FORWARDED_FOR=true` reads the client address counted from the **right** of

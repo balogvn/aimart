@@ -42,7 +42,7 @@ from aimart_parquet.engine.models import (
     OutputFormatName,
     TabularResult,
 )
-from aimart_parquet.errors import AimartError, InvalidRequest
+from aimart_parquet.errors import AimartError, InvalidRequest, problems_of
 from aimart_parquet.payments.pricing import quantum_enabled
 from aimart_parquet.quantum.models import (
     PortfolioOptions,
@@ -211,6 +211,27 @@ def _precheck(service: Service, args: Mapping[str, Any], takes: tuple[str, ...])
 _INPUT_NAME = frozenset({"filename"})
 
 
+def _invalid(name: str, exc: ValidationError) -> CallToolResult:
+    """Arguments a tool's schema refuses: the SDK's answer, without the values (``problems_of``)."""
+    text = f"Error executing tool {name}: {problems_of(exc)}"
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+
+
+def schema_checker(server: MCPServer) -> Callable[[str, dict[str, Any]], CallToolResult | None]:
+    """A free tool call's refusal by the tool's schema, in our words, or None to go on."""
+
+    def check(name: str, arguments: dict[str, Any]) -> CallToolResult | None:
+        tool = server._tool_manager.get_tool(name)  # private: mcp 2.x has no public lookup
+        if tool is not None:
+            try:
+                tool.fn_metadata.validate_arguments(arguments)
+            except ValidationError as exc:
+                return _invalid(name, exc)
+        return None
+
+    return check
+
+
 def argument_checker(
     server: MCPServer, service: Service
 ) -> Callable[[str, dict[str, Any]], CallToolResult | None]:
@@ -218,8 +239,8 @@ def argument_checker(
 
     The x402 gate wraps tools/call outside the SDK's validation, so without this a call with
     invalid arguments was quoted, and when paid also verified, before it was rejected. First an
-    argument the tool does not declare, then the SDK's own validation (its text, as the SDK
-    words it), then what the service would refuse from the arguments alone (exactly one input,
+    argument the tool does not declare, then the SDK's own validation (``_invalid``), then what
+    the service would refuse from the arguments alone (exactly one input,
     a fetchable URL, a SELECT; ``Service.check_*``), as the typed error the tool would return.
     None for a valid call or an unknown tool.
 
@@ -248,9 +269,11 @@ def argument_checker(
         ]
         if unknown:
             service.demand.unknown_arguments(f"mcp:{name}", unknown)
+            shown = ", ".join(key[:64] for key in unknown[:10])
+            more = f" and {len(unknown) - 10:,} more" if len(unknown) > 10 else ""
             return _err(
                 InvalidRequest(
-                    f"{name} does not take {', '.join(unknown)}.",
+                    f"{name} does not take {shown}{more}.",
                     hint=f"Its parameters are: {', '.join(declared)}; you were not charged.",
                 )
             )
@@ -258,8 +281,7 @@ def argument_checker(
             validated = tool.fn_metadata.validate_arguments(arguments)
         except ValidationError as exc:
             service.demand.invalid_fields(f"mcp:{name}", exc, tool.parameters)
-            text = f"Error executing tool {name}: {exc}"  # the SDK's wording for the same error
-            return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+            return _invalid(name, exc)
         try:
             _precheck(service, validated, inputs_among(tool.parameters.get("properties", {})))
         except AimartError as exc:
@@ -294,6 +316,7 @@ def build_mcp(
         version=__version__,
         website_url="https://github.com/balogvn/aimart",
         extensions=extensions or [],
+        subscriptions=False,  # nothing here changes while a client listens
     )
     read_only = ToolAnnotations(
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True

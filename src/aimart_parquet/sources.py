@@ -57,6 +57,7 @@ _UNTARGETABLE_BYTE = re.compile(rb"[^\x21-\x7e]")
 _SPACE_OR_CONTROL = re.compile(r"[\x00-\x20\x7f]")
 _C0_OR_SPACE = "".join(map(chr, range(0x21)))  # stripped from both ends, as WHATWG does
 _URLSAFE_TO_STANDARD = bytes.maketrans(b"-_", b"+/")
+_DATA_URL_HEAD = 4_096  # characters a data: URL's type and parameters (a file name, say) may take
 
 
 def ip_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -411,7 +412,8 @@ def check_base64(data: str, *, max_bytes: int) -> bytes:
         raise _too_large(max_bytes)
     payload = data
     if data[:5].lower() == "data:":  # ':' is in neither alphabet: base64 never starts so
-        header, comma, payload = data[5:].partition(",")
+        header, comma, _ = data[5:_DATA_URL_HEAD].partition(",")
+        payload = data[5 + len(header) + 1 :]
         # Any parameter that says base64, however spaced or placed: 'text/csv; base64' and
         # ';base64;charset=utf-8' decoded at 07fa450, and a header that had to end exactly in
         # ';base64' refused them, lost sales. ('base64' is no media type, so it counts first.)

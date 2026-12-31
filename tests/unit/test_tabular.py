@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import decimal
 
+import duckdb
 import pyarrow as pa
 import pytest
 
 import aimart_testkit as kit
+from aimart_parquet.engine import tabular
 from aimart_parquet.engine.tabular import _cell, preview, query, render, validate_select
 from aimart_parquet.errors import InvalidInput, InvalidRequest, QueryFailed, QueryRejected, Timeout
 
@@ -153,12 +156,104 @@ class TestValidateSelect:
             ("LOAD httpfs", "Only read-only SELECT"),
             ("EXPLAIN SELECT 1", "got EXPLAIN"),
             ("EXPORT DATABASE '/tmp/x'", "Only read-only SELECT"),
+            ("PIVOT data ON region USING sum(units)", "A PIVOT has to list its values."),
+            (
+                "WITH p AS (PIVOT data ON region, id USING sum(units)) FROM p",
+                "A PIVOT has to list its values.",
+            ),
         ],
     )
     def test_everything_else_is_rejected(self, sql: str, message: str) -> None:
         with pytest.raises(QueryRejected, match=message) as info:
             validate_select(sql)
         assert info.value.http_status == 400
+
+
+class TestRefuseOtherStatements:
+    """What is said of SQL before a price is quoted, without parsing it."""
+
+    @pytest.mark.parametrize(
+        ("sql", "message"),
+        [
+            ("", "The SQL is empty."),
+            (" ; ", "The SQL is empty."),
+            ("SELECT 1; SELECT 2", "Send exactly one statement; got 2."),
+            ("SELECT 1;; \n;DROP TABLE data; ", "Send exactly one statement; got 2."),
+            ("DROP TABLE data", "Only read-only SELECT queries are allowed; got DROP."),
+            ("explain SELECT 1", "Only read-only SELECT queries are allowed; got EXPLAIN."),
+            ("-- a\rDROP TABLE data", "Only read-only SELECT queries are allowed; got DROP."),
+            (
+                "-- a\r/* b */\n(( ;Copy data TO 'x'",
+                "Only read-only SELECT queries are allowed; got COPY.",
+            ),
+            ("SELEC 1", "Only read-only SELECT queries are allowed; got SELEC."),
+            ("SELECT1", "Only read-only SELECT queries are allowed; got SELECT1."),
+            ("sélect 1", "Only read-only SELECT queries are allowed; got SÉLECT."),
+            ("1 SELECT", "Only read-only SELECT queries are allowed; got 1."),
+            ("x" * 20_000, f"Only read-only SELECT queries are allowed; got {'X' * 64}."),
+        ],
+    )
+    def test_what_plainly_is_no_select_is_refused(self, sql: str, message: str) -> None:
+        with pytest.raises(QueryRejected) as refused:
+            tabular.refuse_other_statements(sql)
+        assert refused.value.message == message
+        with pytest.raises(QueryRejected):  # and never what the query itself would take
+            validate_select(sql)
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "  (Select 1);; ",
+            "SELECT ';' ; ",
+            "SELECT 1 -- ; SELECT 2",
+            "/* a;b */ SELECT 1",
+            "SELECT 1\0; SELECT 2",  # it ends there, to DuckDB
+            'SELECT 1 AS "a;b"',
+            "SELECT $$a;b$$",
+            "/* /* */ DROP */ SELECT 1",  # one comment, to DuckDB
+            "/*/ DROP */ SELECT 1",
+            "-- a\x0bDROP\nSELECT 1",
+            "-- a\u2028DROP\nSELECT 1",
+            "\ufeffSELECT 1",
+            "\u200bSELECT 1",
+            "SELECT 1;\u200b;",
+        ],
+    )
+    def test_what_the_query_takes_is_let_through(self, sql: str) -> None:
+        tabular.refuse_other_statements(sql)
+        assert validate_select(sql)
+
+    def test_the_first_words_are_those_of_duckdbs_selects(self) -> None:
+        con = duckdb.connect(":memory:")
+        rows = con.execute("SELECT DISTINCT keyword_name FROM duckdb_keywords()").fetchall()
+        words = {word for (word,) in rows} | tabular._SELECTS
+        assert len(words) > 400
+        rest = ("data", "1", "(1)", "table_info('x')", "t AS (SELECT 1) FROM t")
+        rest += ("data ON a IN (1)", "SELECT 1", "TABLES", "ANALYZE SELECT 1", "(SELECT 1)")
+        found = set()
+        for word in words:
+            for sql in (word, *(f"{word} {more}" for more in rest)):
+                with contextlib.suppress(duckdb.Error):
+                    kinds = [statement.type for statement in con.extract_statements(sql)]
+                    if kinds == [duckdb.StatementType.SELECT]:
+                        found.add(word)
+        assert found == tabular._SELECTS
+
+
+def test_sql_is_read_with_the_settings_it_is_run_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = tabular._statement_reader()
+    assert reader is tabular._statement_reader()  # one per process
+    settings = ("enable_external_access", "autoload_known_extensions", "lock_configuration")
+    held = [reader.sql(f"SELECT current_setting('{name}')").fetchone() for name in settings]
+    assert held == [(False,), (False,), (True,)]
+
+    def unread(_: str) -> None:
+        raise AssertionError("read on another connection")  # pragma: no cover - never read
+
+    monkeypatch.setattr(duckdb, "extract_statements", unread)
+    assert validate_select("SELECT 1") == "SELECT 1"
 
 
 class TestQuery:
@@ -172,6 +267,13 @@ class TestQuery:
         assert [[r[0], int(r[1])] for r in result.rows] == [["North", 200], ["South", 250]]
         assert not result.truncated
         assert result.total_rows is None
+
+    def test_a_pivot_runs_as_its_hint_writes_it(self, parquet) -> None:
+        with pytest.raises(QueryRejected) as refused:
+            run({"data": parquet}, "PIVOT data ON region USING sum(units)")
+        hint = refused.value.hint or ""
+        result = run({"data": parquet}, hint[hint.index("PIVOT data") :].rstrip("."))
+        assert result.columns[-2:] == ["North", "South"]
 
     def test_integer_aggregates_are_json_numbers(self, parquet) -> None:
         result = run({"data": parquet}, "SELECT sum(units) AS units FROM data")

@@ -537,7 +537,8 @@ each test's docstring has the incident.
 - **Quoting what cannot succeed** (invariant 7), and **capacity spent before the job slot** (the
   slot is taken before any download or upload copy; one input budget per call). Refused before the
   quote: undecodable or empty `content_base64`, inline bytes that cannot be Parquet sent to
-  inspect, preview or query, URLs that can never be fetched, short SQL that is not one SELECT,
+  inspect, preview or query, URLs that can never be fetched, SQL that plainly is not one SELECT (by
+  its first word and semicolons: it is parsed only in the job's child),
   forms past Starlette's limits or with an empty file part, MCP arguments a tool does not declare
   (but `filename`), an option value the reader of the input's format can never use (that format
   decided from the bytes, as the engine decides it: by the name alone an xlsx named data.csv

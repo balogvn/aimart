@@ -219,7 +219,7 @@ decided from the request alone:
 - A body that is not JSON, or fails the operation's schema: 400 `invalid_request`, "The
   request body is invalid.", with each field in `details.problems`. A body JSON cannot be read
   from has one problem: "JSON decode error", "JSON nested too deeply", "JSON body is not valid
-  UTF-8" or "JSON integer longer than 4300 digits". Besides types and ranges, the schema covers
+  UTF-8" or "JSON integer longer than 100 digits". Besides types and ranges, the schema covers
   an `artifact_id` that is not one `convert` issues ("String should match pattern
   '^[A-Za-z0-9_-]{22,64}$'"), an `encoding` longer than 64 characters, and an `expected_schema`
   that names one column twice ("expected_schema names column 'a' twice."). Names are
@@ -243,7 +243,10 @@ decided from the request alone:
 - An upload form past the form parser's limits: 400 `invalid_request`, "The request body is
   invalid.", with the problem "Form field 'options' is larger than 1024 KB, the most one field
   may hold.", "The form has more than 1000 fields." or "The form has more than 1000 files.".
-  Send long `options` to `POST /v1/convert` as JSON, with a `url` or `content_base64`.
+  Send long `options` to `POST /v1/convert` as JSON, with a `url` or `content_base64`. A form
+  whose content type names a charset may name `utf-8`, `us-ascii`, `iso-8859-1` or
+  `windows-1252`; any other has the problem "The form's charset is not one this service reads:
+  use utf-8.".
 - An `output_format` that is not one of `parquet`, `csv`, `json`, `ndjson`, `jsonl`, `xlsx` or
   `markdown`: on REST the schema problem "Input should be 'parquet', 'csv', 'json', 'ndjson',
   'jsonl', 'xlsx' or 'markdown'", on the upload form 400 `invalid_request`, "output_format
@@ -267,10 +270,18 @@ decided from the request alone:
 - `content_base64` that holds no file: 400 `invalid_request`, "content_base64 is not valid
   base64." (a character outside the base64 alphabets, or a length no padding completes),
   "content_base64 is a data: URL that is not base64-encoded." (a `data:` URL without a
-  `base64` parameter, such as `data:text/csv,` with percent-encoded text) or "content_base64 is empty.". Too large to send inline it is 413
-  `input_too_large` (the request body may be 16 MB): pass a `url` instead. An upload whose
-  `file` part is empty is refused the same way: 400 `invalid_request`, "The uploaded file is
-  empty.".
+  `base64` parameter, such as `data:text/csv,` with percent-encoded text) or "content_base64 is empty.".
+  An upload whose `file` part is empty is refused the same way: 400 `invalid_request`,
+  "The uploaded file is empty.".
+- A body that holds too much: 413 `input_too_large`. For a file sent inline, the request body may
+  be 16 MB, with at most 25,000 commas and brackets in it (base64 has none): pass a `url` instead.
+  Beside `content_base64` a body holds at most 1 MB of names and texts, each name at most 256
+  characters, and an MCP message at most 256 KB, or 1,000 values, beside its tool's arguments.
+  The `options` of an upload hold as many commas and brackets as a body. The free
+  `/v1/verify` and `/v1/feedback` take 64 KB.
+- Over MCP, a body that holds too much is a JSON-RPC error (HTTP 413) whose `message` says which
+  limit, with the `code`, `message` and `hint` in its `data`. So is one that is not a JSON-RPC
+  message in UTF-8, or holds a whole number longer than 100 digits (HTTP 400, `invalid_request`).
 - Over MCP, an argument the tool does not take: 400 `invalid_request`, such as
   "inspect_parquet does not take content_base64.", with the hint "Its parameters are: ..."
   listing the tool's own (a `null` value is ignored, and so is `filename`, which only names the
@@ -289,10 +300,13 @@ decided from the request alone:
   checked when it is fetched, after the quote. Spaces around a URL are dropped, and spaces and
   non-ASCII characters in its path or query are percent-encoded as a browser sends them
   (`my file.csv` is fetched as `my%20file.csv`).
-- SQL of up to 256 characters that is not one read-only SELECT: 400 `query_rejected`, such as
-  "Only read-only SELECT queries are allowed; got DROP.", "Send exactly one statement; got 2."
-  or "SQL syntax error: ...". Longer SQL is checked where the query runs: a paid call is
-  verified first, then refused, and not charged.
+- SQL that plainly is not one read-only SELECT: 400 `query_rejected`, with "Only read-only SELECT
+  queries are allowed; got DROP." or "Send exactly one statement; got 2.". Its first word is
+  `SELECT`, `WITH`, `FROM`, `VALUES`, `TABLE`, `PIVOT`, `PIVOT_WIDER`, `PIVOT_LONGER`, `UNPIVOT`,
+  `DESCRIBE`, `DESC`, `SHOW`, `SUMMARIZE` or `PRAGMA`. What else is wrong with SQL ("SQL syntax
+  error: ...", or "A PIVOT has to list its values.": `PIVOT data ON region IN ('North', 'South')
+  USING sum(units)`) is found where the query runs: a paid call is verified first, then refused,
+  and not charged.
 
 An unpaid empty body (or `{}`), an unpaid upload form without its file, and an unpaid MCP call
 with no arguments still get the price quote. Sent with a payment, they are refused like any

@@ -45,9 +45,13 @@ flowchart LR
 
 1. **Edge middleware** (pure ASGI, outermost first). `AccessLogMiddleware` assigns a request
    ID and logs whether a payment settled. `RateLimitMiddleware` runs a token bucket per client
-   IP. `BodyLimitMiddleware` enforces 16 MB for JSON and MCP requests and the input cap for
-   multipart uploads, while the body streams. `FormPeekMiddleware` reads up to 1 MiB of an
-   upload form, so its `options` can be checked before the quote, then replays it unchanged.
+   IP. `BodyLimitMiddleware` enforces 16 MB for JSON and MCP requests, 64 KB for the free
+   `/v1/verify` and `/v1/feedback` and the input cap for multipart uploads, and counts the commas
+   and brackets of a JSON body (at most 25,000), while the body streams. How long its names and
+   texts may be (`text_refusal`) is checked once it is read as JSON: by `_body_check` for REST, by
+   `MessageLimit` for MCP, which gives the SDK only what it has read as a JSON-RPC message.
+   `FormPeekMiddleware` reads up to 1 MiB of an upload form, so its `options` can be checked
+   before the quote, then replays it unchanged.
 2. **Payment gate.** A request that can only fail is refused before any quote: an invalid
    REST body or form is a 400 (`_body_check`, `_form_check` in `api/app.py`), invalid MCP tool
    arguments an `isError` result (`argument_checker`), and a tool this deployment does not

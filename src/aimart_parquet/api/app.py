@@ -31,7 +31,6 @@ import email.message
 import hmac
 import json
 import logging
-import sys
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 
@@ -53,12 +52,18 @@ from aimart_parquet import __version__
 from aimart_parquet.api import discovery
 from aimart_parquet.api.middleware import (
     FORM_TYPES,
+    MAX_JSON_ITEMS,
+    MCP_PATH,
     AccessLogMiddleware,
     BodyLimitMiddleware,
     FormPeek,
     FormPeekMiddleware,
+    LongNumber,
+    MessageLimit,
     RateLimitMiddleware,
     ScopeDefaultsMiddleware,
+    text_refusal,
+    whole_number,
 )
 from aimart_parquet.api.schemas import (
     ConvertBody,
@@ -89,9 +94,16 @@ from aimart_parquet.engine.models import (
     TabularResult,
     export_format,
 )
-from aimart_parquet.errors import AimartError, ArtifactNotFound, InvalidRequest, MethodNotAllowed
+from aimart_parquet.errors import (
+    AimartError,
+    ArtifactNotFound,
+    InputTooLarge,
+    InvalidRequest,
+    MethodNotAllowed,
+    shortened,
+)
 from aimart_parquet.logs import configure as configure_logging
-from aimart_parquet.mcp.server import argument_checker, build_mcp
+from aimart_parquet.mcp.server import argument_checker, build_mcp, schema_checker
 from aimart_parquet.payments.pricing import BY_KEY, quantum_enabled
 from aimart_parquet.provenance import Signer
 from aimart_parquet.quantum.models import PortfolioResult, QuantumCompressResult
@@ -125,7 +137,7 @@ def _invalid_body(errors: Iterable[Mapping[str, Any]]) -> JSONResponse:
     problems = [
         {
             "field": ".".join(str(p) for p in e.get("loc", ()) if p != "body"),
-            "problem": e.get("msg"),
+            "problem": shortened(str(e.get("msg"))),
         }
         for e in list(errors)[:20]
     ]
@@ -135,7 +147,7 @@ def _invalid_body(errors: Iterable[Mapping[str, Any]]) -> JSONResponse:
     return JSONResponse(err.to_dict(), status_code=400)
 
 
-def _wrong_method(method: str, allow: str, base_url: str) -> JSONResponse:
+def _wrong_method(method: str, allow: str, base_url: str, *, about: str = "") -> JSONResponse:
     """The 405 of an address that exists but takes another method: which one, and what to read.
 
     A paid route opened in a browser or by a crawler is a GET, and it was the bare 404 of a page
@@ -146,12 +158,60 @@ def _wrong_method(method: str, allow: str, base_url: str) -> JSONResponse:
     err = MethodNotAllowed(
         f"This address takes {takes}, not {method}.",
         # Not "how to call it is at": the free pages (/, /health, /llms.txt) are in neither.
-        hint=f"Send {takes} instead. The API is described at {base_url}/docs, and for a program "
-        f"at {base_url}/openapi.json. Prices: {base_url}/pricing.",
+        hint=f"{about or f'Send {takes} instead.'} The API is described at {base_url}/docs, and "
+        f"for a program at {base_url}/openapi.json. Prices: {base_url}/pricing.",
     )
     return JSONResponse(
         err.to_dict(), status_code=err.http_status, headers={"Allow": ", ".join(methods)}
     )
+
+
+def _mcp_entry(mcp_app: ASGIApp, base_url: str) -> ASGIApp:
+    """The MCP app, which takes a POST of its address (``MessageLimit``), and no other method.
+
+    A client may GET the address to hear what a server says unasked. This one says nothing
+    unasked: it keeps no session, and answers each call in plain JSON. The MCP specification has
+    such a server answer 405, and its clients then carry on without the stream; the SDK opened
+    one all the same, silent until the client or the host's time limit ended it.
+    """
+    posted = MessageLimit(mcp_app)
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        # rstrip: the MCP app's route also matches the address with a line break after it.
+        if scope["type"] != "http" or scope["path"].rstrip("\n") != MCP_PATH:
+            await mcp_app(scope, receive, send)
+        elif scope["method"] == "POST":
+            await posted(scope, receive, send)
+        else:
+            about = "It is an MCP server without an event stream: point an MCP client at it."
+            refusal = _wrong_method(scope["method"], "POST", base_url, about=about)
+            await refusal(scope, receive, send)
+
+    return app
+
+
+def _read_json(raw: bytes) -> tuple[Any, JSONResponse | None]:
+    """A paid route's body read as JSON, or the refusal of one that cannot be, or that holds more
+    text than any route takes (``text_refusal``)."""
+    try:
+        value = json.loads(raw, parse_int=whole_number)
+    except json.JSONDecodeError as exc:
+        return None, _invalid_body([{"loc": (exc.pos,), "msg": "JSON decode error"}])
+    except RecursionError:
+        # 200,000 '[' (400 KB, under the body limit) escaped as a bare 500.
+        return None, _invalid_body([{"loc": (), "msg": "JSON nested too deeply"}])
+    # Both used to be let through to the quote; paid, they were verified and then got
+    # FastAPI's untyped 400 {"detail": "There was an error parsing the body"}.
+    except UnicodeDecodeError:  # a latin-1 'café', say
+        return None, _invalid_body([{"loc": (), "msg": "JSON body is not valid UTF-8"}])
+    except LongNumber as exc:
+        return None, _invalid_body([{"loc": (), "msg": str(exc)}])
+    file = value.get("content_base64") if isinstance(value, dict) else None
+    refusal = text_refusal(value, file=file)
+    if refusal is None:
+        return value, None
+    error = InputTooLarge(refusal.message, hint=refusal.hint)
+    return None, JSONResponse(error.to_dict(), status_code=error.http_status)
 
 
 def _is_json(content_type: str) -> bool:
@@ -195,6 +255,12 @@ _UPLOAD_FORM = f"form:POST {BY_KEY['convert_upload'].path}"
 def _convert_options(options: str | None, *, demand: DemandSignals | None = None) -> ConvertOptions:
     """The upload form's ``options`` field, as the route parses it (and the check before it,
     which passes ``demand`` to count the option names and the format value it refuses)."""
+    if options and sum(map(options.count, ",[{")) > MAX_JSON_ITEMS:  # as in any JSON body
+        raise InputTooLarge(
+            f"options holds more than {MAX_JSON_ITEMS:,} commas and brackets.",
+            hint="An expected_schema of 2,000 columns, the most there are, holds about 12,000, "
+            "and more only if their names do: shorten them or leave it out.",
+        )
     try:
         return ConvertOptions.model_validate_json(options) if options else ConvertOptions()
     except ValidationError as exc:
@@ -202,9 +268,11 @@ def _convert_options(options: str | None, *, demand: DemandSignals | None = None
         if demand is not None:
             demand.invalid_fields(_UPLOAD_FORM, problems, ConvertOptions, prefix=("options",))
         # Without the input: a field's whole value used to come back in the hint (100 KB of an
-        # encoding name), and it can be the caller's data.
-        shown = [{k: v for k, v in p.items() if k != "input"} for p in problems[:3]]
-        raise InvalidRequest("options is not valid ConvertOptions JSON.", hint=str(shown)) from exc
+        # encoding name), and it can be the caller's data. The message says what ctx does.
+        shown = [{k: p[k] for k in ("type", "loc", "msg")} for p in problems[:3]]
+        raise InvalidRequest(
+            "options is not valid ConvertOptions JSON.", hint=shortened(str(shown))
+        ) from exc
 
 
 def _output_format(
@@ -410,7 +478,9 @@ def _body_check(
         try:
             raw = await request.body()  # Starlette replays it to the route
         except ClientDisconnect:
-            return None  # over the body limit: BodyLimitMiddleware answers 413
+            # Nobody is left to read this, or BodyLimitMiddleware puts its 413 in its place. It
+            # is an answer all the same: without one a payment would be verified next.
+            return _invalid_body([{"loc": (), "msg": "The body did not arrive whole"}])
         if not paying and _price_probe(raw):
             return None
         if not raw:
@@ -418,22 +488,9 @@ def _body_check(
         value: Any = raw
         declared = request.headers.get("content-type")
         if declared is None or _is_json(declared):
-            try:
-                value = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                return _invalid_body([{"loc": (exc.pos,), "msg": "JSON decode error"}])
-            except RecursionError:
-                # 200,000 '[' (400 KB, under the body limit) escaped as a bare 500.
-                return _invalid_body([{"loc": (), "msg": "JSON nested too deeply"}])
-            # Both used to be let through to the quote; paid, they were verified and then got
-            # FastAPI's untyped 400 {"detail": "There was an error parsing the body"}.
-            except UnicodeDecodeError:  # a latin-1 'café', say
-                return _invalid_body([{"loc": (), "msg": "JSON body is not valid UTF-8"}])
-            except ValueError:  # the one other: an integer past Python's digit limit
-                digits = sys.get_int_max_str_digits()
-                return _invalid_body(
-                    [{"loc": (), "msg": f"JSON integer longer than {digits} digits"}]
-                )
+            value, unread = _read_json(raw)
+            if unread is not None:
+                return unread
         try:
             body = model.model_validate(value, from_attributes=True)
         except ValidationError as exc:
@@ -537,8 +594,9 @@ def create_app(
     mcp = build_mcp(service, settings, local_mode=False, extensions=[gate] if gate else [])
     if gate is not None:
         gate.check_arguments = argument_checker(mcp, service)
+        gate.check_free = schema_checker(mcp)
     mcp_app = mcp.streamable_http_app(
-        streamable_http_path="/mcp",
+        streamable_http_path=MCP_PATH,
         stateless_http=True,
         json_response=True,
         transport_security=_transport_security(settings),
@@ -818,7 +876,7 @@ def create_app(
     # What no route takes: /mcp, and a 404 for the rest. It was a mount at "/", which matches
     # every path in full, so a route asked for with the wrong method was that 404 too, and the
     # router never got to its 405.
-    app.router.default = mcp_app
+    app.router.default = _mcp_entry(mcp_app, settings.public_base_url)
 
     app.add_middleware(InternalErrorMiddleware)
     app.add_middleware(
@@ -826,6 +884,7 @@ def create_app(
         default_limit=JSON_BODY_LIMIT,
         upload_limit=settings.max_input_bytes + 1024 * 1024,
         upload_paths=("/v1/convert/upload",),
+        small_paths=("/v1/verify", "/v1/feedback"),
     )
     app.add_middleware(
         RateLimitMiddleware,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 import traceback
 from typing import Any
 
@@ -34,6 +35,18 @@ JWT = kit.jwt_shaped(
     {"sub": "4f2a9c1e", "iss": "cdp"},
     "signature-of-sixty-four-bytes-exactly-as-ed25519",
 )
+# One whose header holds an object: base64url writes that as a second 'eyJ' in its first part.
+NESTED = kit.jwt_shaped({"ab": {"kid": 1}}, {"iss": "cdp"}, "a-signature")
+
+
+def nested(times: int) -> str:
+    """A JWT with that many more objects, one in the other, in its header."""
+    header: dict[str, Any] = {"kid": 1}
+    for _ in range(times):
+        header = {"ab": header}
+    return kit.jwt_shaped(header, {"iss": "cdp"}, "a-signature")
+
+
 OPAQUE = "0123456789abcdefABCDEF+/~-._=="  # an opaque bearer token, as RFC 6750 allows one
 # A Solana signature (base58) with 'eyJ' inside it, as about one in two thousand has.
 SIGNATURE = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz1CosKDeyJYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6Uj"
@@ -62,12 +75,47 @@ SIGNATURE = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz1CosKDeyJYjCJjBRnbJLgp8uirBgmQpjKhoR4t
         (f"cut: %22{JWT[:30]}", f"cut: %22{REDACTED}"),
         # Whole, glued to whatever comes before it: a letter, a colour code.
         (f"x{JWT}", f"x{REDACTED}"),
+        (f"x{NESTED}", f"x{REDACTED}"),
         (f"\x1b[31m{JWT}\x1b[0m", f"\x1b[31m{REDACTED}\x1b[0m"),
     ],
 )
 def test_a_bearer_token_and_a_jwt_are_taken_out(text: str, clean: str) -> None:
     assert redact(text) == clean
     assert redact(clean) == clean  # nothing left to take out the second time
+
+
+@pytest.mark.parametrize("times", range(5))
+def test_a_header_of_objects_is_taken_out_whole(times: int) -> None:
+    token = nested(times)
+    assert token.partition(".")[0].count("eyJ") == times + 1
+    assert redact(f"x{token} and x{token}") == f"x{REDACTED} and x{REDACTED}"
+
+
+@pytest.mark.parametrize("before", ["Bearer ", "token=", '"', "%22", ""])
+def test_a_token_that_starts_a_word_is_taken_out_whatever_its_header_holds(before: str) -> None:
+    kept = "" if before == "Bearer " else before
+    assert redact(f"{before}{nested(12)}!") == f"{kept}{REDACTED}!"
+
+
+def test_the_nested_token_is_one() -> None:
+    assert nested(1) == NESTED
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x" + "eyJ" * 70_000,
+        "xeyJa." * 35_000,
+        "x" + ("a" * 5 + "eyJ") * 26_000,
+        "bearer " * 30_000,
+    ],
+    ids=["eyJ", "eyJ.", "words", "bearer"],
+)
+def test_a_long_text_takes_time_in_step_with_its_length(text: str) -> None:
+    """No part of a text is read more than a few times."""
+    began = time.perf_counter()
+    redact(text)
+    assert time.perf_counter() - began < 1
 
 
 @pytest.mark.parametrize(

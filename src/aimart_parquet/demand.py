@@ -91,6 +91,7 @@ MAX_KEYS = 500  # keys in one counter; later keys are counted as OTHER
 # without a reason, and the reasons met), and the file's size bound counts on so few.
 MAX_OUTCOMES = 100
 MAX_NAMES = 10  # names recorded from one refused call
+MAX_READ = 4_000  # characters read of a text an agent sends, which can be megabytes
 RETENTION_DAYS = 30  # how long a capability request's text is kept
 SAVE_INTERVAL_S = 5.0
 STATE_FILE = "state.json"
@@ -198,7 +199,7 @@ class CapabilityAck(BaseModel):
 def _clean(text: str | None, limit: int) -> str | None:
     if text is None:
         return None
-    return _CONTROL.sub(" ", text).strip()[:limit] or None
+    return _CONTROL.sub(" ", text[:MAX_READ]).strip()[:limit] or None
 
 
 def extension_of(filename: str | None) -> str:
