@@ -348,7 +348,12 @@ one `SELECT` (400 `invalid_request`, 422 `invalid_input`, 422 `url_not_allowed` 
 | convert's export (`output_format`) | 64 MB a file; an xlsx 500,000 cells, and an Excel sheet's 1,048,575 rows below the header and 16,384 columns | `AIMART_MAX_EXPORT_BYTES`, `AIMART_MAX_EXPORT_XLSX_CELLS` | 413 `input_too_large`, unpaid, with nothing stored |
 | time | 120 s to convert, 15 s to inspect, preview or query | `AIMART_CONVERT_TIMEOUT_S`, `AIMART_QUERY_TIMEOUT_S` | 504 `timeout` |
 | downloads | 60 s of downloading for all of a call's `url` inputs together | `AIMART_FETCH_TIMEOUT_S` | 422 `fetch_failed` |
-| concurrency | 2 jobs; a call waits for a free one as long as its payment window leaves it (60 s to convert, 165 s to inspect or preview, 160 s to query), with up to 4 calls per job waiting | `AIMART_MAX_CONCURRENT_JOBS`, `AIMART_QUEUE_WAIT_S` | 503 `busy` |
+| concurrency | 2 jobs; once taken in, a call waits for a free one as long as its payment window leaves it (60 s to convert, 165 s to inspect or preview, 160 s to query), with up to 4 calls per job waiting | `AIMART_MAX_CONCURRENT_JOBS`, `AIMART_QUEUE_WAIT_S` | 503 `busy` |
+
+A request has 120 s to arrive whole (408 `timeout`), and of more than 32 that are slow to arrive
+the slowest is turned away (503 `busy`). Paid calls and bodies over 256 KB are taken in 4 at a time,
+or twice as many as there are jobs if that is more, and one may wait 30 s for its turn (503 `busy`).
+A price quote asked for with a smaller body waits for none of them.
 
 **CSV memory no longer grows with the file.** The text is staged as compressed Parquet instead of
 loaded into a table, so a conversion's process stays at about 150-330 MiB whatever the file's size

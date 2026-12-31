@@ -35,6 +35,9 @@ is valid for): a paid call may wait for a job slot, download its inputs and run 
 it. A shorter timeout answered 504 to calls still running, and one that finished afterwards
 could still be settled: charged for a response the caller never received.
 
+`concurrency=4` is lower than on Modal (100) because `/tmp` is RAM here: a body waits there until
+it is whole (`WholeBodyMiddleware`).
+
 Memory on that instance is shared by the API (about 250 MB), the forkserver (about 250 MB), two
 jobs (`AIMART_MAX_CONCURRENT_JOBS=2`) and, without a bucket, the artifacts in RAM-backed `/tmp`.
 Each job is a child process that the parent kills once its resident memory plus its temporary
@@ -55,10 +58,9 @@ in-flight call.
 ## 0. Deploy on Modal (the current host), step by step
 
 What runs: one container that reserves a quarter of a CPU core and 512 MiB and may use up to
-2 GiB (`deploy/modal_app.py`), up to 4 requests at once, at most one container, stopped one
-minute after the last request and started again by the next one (a cold start of several
-seconds). Stored outputs live on the Modal Volume
-`aimart-artifacts`, so download links last their full hour across restarts (1 GiB budget by
+2 GiB (`deploy/modal_app.py`), up to 100 requests at once, one container at most and one kept
+running. Stored outputs live on the Modal Volume `aimart-artifacts`, so download links last their
+full hour across restarts (1 GiB budget by
 default); each call's temporary files stay on the container's local disk. Modal gives a web
 request at most 150 s, then answers with a redirect a paying client must not see, so the paid
 timeouts are tighter than on Cloud Run: 60 s per conversion, 30 s for all of a call's

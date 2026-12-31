@@ -21,6 +21,8 @@ import pytest
 import aimart_testkit as kit
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from starlette.types import Message
 
 pytestmark = pytest.mark.anyio
@@ -41,9 +43,11 @@ async def _payment_header(h: kit.AppHarness) -> bytes:
     )
 
 
-async def _call(h: kit.AppHarness, *, hang_up: bool) -> tuple[int, dict[str, Any]]:
-    """POST /v1/convert, paid, straight through ASGI. With ``hang_up`` the client is gone once
-    its body is sent, as a server's receive reports it (every later receive is a disconnect)."""
+async def _call(
+    h: kit.AppHarness, *, gone: Callable[[], bool] | None = None
+) -> tuple[int, dict[str, Any]]:
+    """POST /v1/convert, paid, straight through ASGI. The client hangs up once ``gone`` says so,
+    as a server's receive reports it (every later receive is a disconnect)."""
     body = json.dumps(BODY).encode()
     scope: dict[str, Any] = {
         "type": "http",
@@ -72,8 +76,11 @@ async def _call(h: kit.AppHarness, *, hang_up: bool) -> tuple[int, dict[str, Any
         if not sent_body:
             sent_body = True
             return {"type": "http.request", "body": body, "more_body": False}
-        if not hang_up:
+        if gone is None:
             await finished.wait()  # a connected client: nothing more until the response ends
+        else:
+            while not gone():  # noqa: ASYNC110 - no event exists
+                await anyio.sleep(0.001)
         return {"type": "http.disconnect"}
 
     messages: list[Message] = []
@@ -92,7 +99,9 @@ async def _call(h: kit.AppHarness, *, hang_up: bool) -> tuple[int, dict[str, Any
 async def test_a_call_whose_client_hung_up_is_not_settled(
     paid_app: kit.AppHarness, facilitator: kit.FakeFacilitator
 ) -> None:
-    status, payload = await _call(paid_app, hang_up=True)
+    # While its call runs. Until 0.5.3 this test's client was gone as soon as its body was sent;
+    # such a one is now turned away before that (below).
+    status, payload = await _call(paid_app, gone=lambda: bool(facilitator.verified))
     assert status == 499, payload  # before: 200, and settled
     assert payload["error"]["code"] == "client_disconnected"
     assert len(facilitator.verified) == 1
@@ -102,10 +111,20 @@ async def test_a_call_whose_client_hung_up_is_not_settled(
     assert [p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")] == []
 
 
+async def test_a_call_whose_client_is_gone_before_it_begins_is_not_even_verified(
+    paid_app: kit.AppHarness, facilitator: kit.FakeFacilitator
+) -> None:
+    status, payload = await _call(paid_app, gone=lambda: True)
+    assert status == 499, payload
+    assert payload["error"]["code"] == "client_disconnected"
+    assert facilitator.verified == []  # before: verified and run, then not settled
+    assert facilitator.settled == []
+
+
 async def test_a_connected_client_is_settled(
     paid_app: kit.AppHarness, facilitator: kit.FakeFacilitator
 ) -> None:
-    status, payload = await _call(paid_app, hang_up=False)
+    status, payload = await _call(paid_app)
     assert status == 200, payload
     assert payload["report"]["rows"] == 2
     assert len(facilitator.settled) == 1

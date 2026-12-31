@@ -75,6 +75,9 @@ REASONS = {
     "invalid_request": "the request itself was invalid",
     "internal_error": "a crash in the service",
     "http_499": "the caller went away before its answer",
+    "client_disconnected": "the caller went away before its turn came",
+    "busy": "the service was full",
+    "timeout": "it took too long",
     "settlement_pending": "sent but not confirmed: look the transaction up",
 }
 
