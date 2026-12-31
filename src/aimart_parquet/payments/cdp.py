@@ -230,7 +230,7 @@ class CdpFacilitatorClient(LenientSettleClient):
     """
 
     refused = False
-    # Why, for the line that drops it from the next quote (``Payments._initialize``).
+    # Why, for the line that drops it from the next quote (``Payments._take_in``).
     refusal = "it refused this service's key"
 
     def __init__(

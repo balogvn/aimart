@@ -13,6 +13,10 @@ Three findings of the review of the mainnet facilitators (2026-11-15), each repr
    nobody else the answer is the typed, unpaid 503.
 3. A price floor that is not a whole number (``"0.78"``) raised between swapping the SDK
    server in and marking it initialized: every paid route a 503, every request a new round.
+
+A retry round runs in the background since 2026-12-31 (test_fix_quotes_do_not_wait): the quote
+that starts it no longer waits for it, and the next one takes its answers in. These tests used
+to read a round's outcome after the first of the two; ``retry_round`` makes both.
 """
 
 from __future__ import annotations
@@ -60,6 +64,14 @@ def down() -> RuntimeError:
     return RuntimeError("Facilitator get_supported failed (502): <html>cloudflare</html>")
 
 
+async def retry_round(payments: Payments, clock: Clock) -> None:
+    """One whole round, as quotes make it: the first starts it, the next takes it in."""
+    clock.now += ROUND
+    await payments.ensure_initialized()
+    await kit.round_over(payments)
+    await payments.ensure_initialized()
+
+
 def route(payments: Payments, network: str = BASE) -> Any:
     return payments.server._facilitator_clients_map[network]["exact"].client
 
@@ -91,17 +103,15 @@ async def test_one_failed_supported_in_a_retry_round_does_not_move_the_network(
     await payments.ensure_initialized()
     assert route(payments) is serving
 
-    clock.now += ROUND
     serving.supported_error = down()  # one 502; its verify and settle are untouched
-    await payments.ensure_initialized()
+    await retry_round(payments, clock)
     # Before: `later`, for at least the next 300 s, though `serving` was healthy again.
     assert route(payments) is serving
     assert payments.served == [(BASE, PAYEE)]
     assert (serving.supported_calls, later.supported_calls) == (2, 2)
 
     serving.supported_error = None
-    clock.now += ROUND
-    await payments.ensure_initialized()
+    await retry_round(payments, clock)
     assert route(payments) is serving
 
 
@@ -113,17 +123,15 @@ async def test_two_failing_at_once_do_not_hand_the_network_to_one_that_came_back
     payments = Payments(mainnet, [first, second, third])
     clock = payments._clock = Clock()
     await payments.ensure_initialized()
-    clock.now += ROUND
     first.supported_error = second.supported_error = down()
     third.supported_error = None
-    await payments.ensure_initialized()
+    await retry_round(payments, clock)
     assert route(payments) is first
     # And when the one in front fails for good the network falls to the next in order, not
     # past it to the last.
     second.supported_error = None
     for _ in range(payments_module.KEPT_ROUNDS):
-        clock.now += ROUND
-        await payments.ensure_initialized()
+        await retry_round(payments, clock)
     assert route(payments) is second
 
 
@@ -140,6 +148,7 @@ async def test_a_paid_call_after_such_a_round_is_settled_by_the_same_facilitator
         clock.now += ROUND
         serving.supported_error = down()
         assert (await h.http.post("/v1/inspect", json={"artifact_id": A})).status_code == 402
+        await kit.round_over(h.payments)  # so the quote this payment answers comes after it
         paid = await h.paying.post(
             "/v1/convert", json={"content_base64": kit.b64(b"a,b\n1,2\n"), "filename": "x.csv"}
         )
@@ -159,11 +168,9 @@ async def test_a_facilitator_silent_for_too_long_is_dropped_and_returns_when_it_
     serving.supported_error, later.supported_error = down(), None
     with caplog.at_level(logging.WARNING, logger="aimart.payments"):
         for _ in range(payments_module.KEPT_ROUNDS):
-            clock.now += ROUND
-            await payments.ensure_initialized()
+            await retry_round(payments, clock)
             assert route(payments) is serving  # kept: /supported can fail while verify works
-        clock.now += ROUND
-        await payments.ensure_initialized()
+        await retry_round(payments, clock)
     # Before: quoted until the process restarted, because every later round "found less".
     assert route(payments) is later
     (dropped,) = warnings(caplog, "facilitator dropped")
@@ -171,12 +178,31 @@ async def test_a_facilitator_silent_for_too_long_is_dropped_and_returns_when_it_
     assert "cloudflare" not in kit.logged_text(caplog.records)
 
     serving.supported_error = None
-    clock.now += ROUND
-    await payments.ensure_initialized()
+    await retry_round(payments, clock)
     assert route(payments) is serving
     clock.now += ROUND * 10
     await payments.ensure_initialized()  # everybody answered: nobody is asked again
+    await kit.round_over(payments)  # one started in the background would count by now
     assert serving.supported_calls == payments_module.KEPT_ROUNDS + 3
+
+
+async def test_only_failed_rounds_in_a_row_drop_a_facilitator(mainnet: Settings) -> None:
+    # An answer in between shows that it is there: the count starts again.
+    serving, never, later = fake("serving"), fake("never", supported_error=down()), fake("later")
+    payments = Payments(mainnet, [serving, never, later])
+    clock = payments._clock = Clock()
+    await payments.ensure_initialized()
+    for _ in range(2):
+        serving.supported_error = down()
+        for _ in range(payments_module.KEPT_ROUNDS):
+            await retry_round(payments, clock)
+        serving.supported_error = None
+        await retry_round(payments, clock)
+        assert route(payments) is serving
+    serving.supported_error = down()
+    for _ in range(payments_module.KEPT_ROUNDS):
+        await retry_round(payments, clock)
+    assert route(payments) is serving
 
 
 async def test_the_only_facilitator_dropped_means_the_typed_unpaid_503_until_it_answers(
@@ -188,10 +214,13 @@ async def test_the_only_facilitator_dropped_means_the_typed_unpaid_503_until_it_
         clock = h.payments._clock = Clock()
         assert (await h.http.post("/v1/inspect", json={"artifact_id": A})).status_code == 402
         only.supported_error = down()
-        for _ in range(payments_module.KEPT_ROUNDS):
+        # The quote that starts the round that drops it still goes out (until 2026-12-31 that
+        # one was the first 503). The next takes the round in, asks once more itself, and is
+        # refused.
+        for _ in range(payments_module.KEPT_ROUNDS + 1):
             clock.now += ROUND
             assert (await h.http.post("/v1/inspect", json={"artifact_id": A})).status_code == 402
-        clock.now += ROUND
+            await kit.round_over(h.payments)
         refused = await h.http.post("/v1/inspect", json={"artifact_id": A})
         paying = await h.paying.post("/v1/inspect", json={"artifact_id": A})
         assert not h.payments.is_initialized()
@@ -214,13 +243,12 @@ async def test_a_facilitator_that_stops_listing_the_network_loses_it_at_once(
     clock = payments._clock = Clock()
     await payments.ensure_initialized()
     serving.networks = (SOLANA,)  # it answered, and no longer offers Base: that is not a blip
-    clock.now += ROUND
-    await payments.ensure_initialized()
+    await retry_round(payments, clock)
     assert route(payments) is later
 
 
 async def test_an_unexpected_failure_in_a_retry_round_is_not_repeated_by_every_request(
-    mainnet: Settings, monkeypatch: pytest.MonkeyPatch
+    mainnet: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     serving, unneeded = fake("serving"), fake("unneeded", supported_error=down())
     payments = Payments(mainnet, [serving, unneeded])
@@ -232,11 +260,14 @@ async def test_an_unexpected_failure_in_a_retry_round_is_not_repeated_by_every_r
         raise RuntimeError("the SDK refused something")
 
     monkeypatch.setattr(payments, "_new_server", broken)
-    clock.now += ROUND
-    with pytest.raises(RuntimeError):
-        await payments.ensure_initialized()
+    # Until 2026-12-31 this raised, a 503 for the quote that ran the round: it is in the log
+    # now, and no request's business.
+    await retry_round(payments, clock)
+    assert len(warnings(caplog, "facilitator initialization failed")) == 1
     # The round is over for this cool-down; what was serving still serves.
     await payments.ensure_initialized()
+    await kit.round_over(payments)  # one started in the background would count by now
+    assert len(warnings(caplog, "facilitator initialization failed")) == 1
     assert serving.supported_calls == 2
     assert payments.is_initialized()
     assert payments.server is server
@@ -281,6 +312,7 @@ async def test_with_every_default_answering_dexter_is_not_a_reason_to_ask_again(
     assert route(payments) is xpay
     clock.now += ROUND * 10
     await payments.ensure_initialized()
+    await kit.round_over(payments)  # one started in the background would count by now
     assert [f.supported_calls for f in (xpay, primer, dexter)] == [1, 1, 1]
 
 

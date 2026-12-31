@@ -7,6 +7,7 @@ conftest.py; anything a test needs to *call* with its own arguments lives here.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import io
@@ -270,6 +271,15 @@ async def running_app(
             httpx.AsyncClient(transport=paying, base_url=BASE_URL) as paying_http,
         ):
             yield AppHarness(app, settings, facilitator, payments, http, paying_http)
+
+
+async def round_over(payments: Payments) -> None:
+    """Wait until the round of GET /supported that a quote started in the background is over.
+
+    The next quote takes its answers in (``Payments.ensure_initialized``).
+    """
+    if payments._round is not None:
+        await asyncio.wait({payments._round})
 
 
 @contextlib.asynccontextmanager

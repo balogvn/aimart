@@ -37,7 +37,8 @@ then run, then settle only on success. While building it we found three problems
 - **REST:** we use the SDK middleware with `sync_facilitator_on_start=False`, wrapped by
   `Payments.http_middleware()`. For paid paths, the wrapper first calls
   `Payments.ensure_initialized()`: a lazy, double-checked, lock-protected
-  `server.initialize()` plus a price-floor check. If initialization fails, the wrapper
+  `server.initialize()` plus a price-floor check (since 2026-12-31 callers share one round
+  instead of a lock: ADR 0003, last amendment). If initialization fails, the wrapper
   answers `503 payments_unavailable` ("you were not charged"). The middleware covers the
   paid `/v1/*` routes only.
 - **MCP:** `payments/mcp_gate.py` (`X402McpGate`) intercepts `tools/call` for paid tools only.

@@ -523,8 +523,10 @@ GitHub secrets below.
    customers. Then, in the app's log on modal.com, search for `extension responses`: a line
    `[x402] extension responses: {"bazaar": ...}` means CDP settled the payment and took the
    description (its `status` says how it went). No such line, but a `facilitator skipped` or
-   `facilitator verify failed` WARNING, means the payment went to xpay, unlisted: pay once
-   more after 5 minutes.
+   `facilitator verify failed` WARNING, means the payment went to xpay, unlisted. After 5
+   minutes ask for a price without paying, which has the service ask CDP again
+   (`curl -X POST -H 'content-type: application/json' -d '{}' <service URL>/v1/convert`), wait
+   15 seconds, and pay once more.
 6. **Confirm the listing**, up to about 15 minutes later. Open, in a browser,
    `https://api.cdp.coinbase.com/platform/v2/x402/discovery/merchant?payTo=<your payee address>`
    (public, no key; the address exactly as `/pricing` shows it): it lists every resource CDP
