@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.3](https://github.com/balogvn/aimart/compare/v0.5.2...v0.5.3) (2026-12-31)
+
+
+### Bug fixes
+
+* **api:** limit what one request may hold ([843c5d5](https://github.com/balogvn/aimart/commit/843c5d515f171fae014f4116e1633a694d11330d))
+* **api:** limit what one request may hold ([ed6cf51](https://github.com/balogvn/aimart/commit/ed6cf51bf6bdff2f0a354d891bac87f5ec87a38a))
+* **query:** parse SQL only where the query runs ([368fe03](https://github.com/balogvn/aimart/commit/368fe039fac418b2e014cb8e733ad7258650d5b3))
+* **redact:** bound how far each start of a token is read ([b17a170](https://github.com/balogvn/aimart/commit/b17a1703019605ecf26fe786bb8413f5c6f5f61b))
+
 ## [0.5.2](https://github.com/balogvn/aimart/compare/v0.5.1...v0.5.2) (2026-12-22)
 
 
