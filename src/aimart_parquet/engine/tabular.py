@@ -25,6 +25,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import decimal
+import functools
 import io
 import json
 import os
@@ -584,28 +585,95 @@ def _rows_from(
         offset = 0
 
 
-def validate_select(sql: str) -> str:
+@functools.cache
+def _statement_reader() -> duckdb.DuckDBPyConnection:
+    """The connection SQL is read on, one per process, with the settings of those that run it."""
+    return connect(memory_limit="64MB", threads=1)
+
+
+def _statement(sql: str) -> str:
     text = sql.strip().rstrip(";").strip()
     if not text:
         raise QueryRejected(
             "The SQL is empty.", hint="Send one SELECT statement, e.g. SELECT * FROM data LIMIT 10."
         )
+    return text
+
+
+def _several(count: int) -> QueryRejected:
+    return QueryRejected(
+        f"Send exactly one statement; got {count}.", hint="Combine logic with CTEs (WITH ...)."
+    )
+
+
+def _no_select(kind: str) -> QueryRejected:
+    return QueryRejected(
+        f"Only read-only SELECT queries are allowed; got {kind}.",
+        hint="Use SELECT (CTEs, DESCRIBE and SUMMARIZE are fine). The data cannot be modified.",
+    )
+
+
+# The first words of every statement that is a SELECT to DuckDB; a test asks it about each of
+# its keywords.
+_SELECTS = frozenset(
+    {
+        "desc",
+        "describe",
+        "from",
+        "pivot",
+        "pivot_longer",
+        "pivot_wider",
+        "pragma",
+        "select",
+        "show",
+        "summarize",
+        "table",
+        "unpivot",
+        "values",
+        "with",
+    }
+)
+# The first word, after blanks, comments, "(" and ";". Where DuckDB may see it elsewhere (after a
+# comment inside a comment, or a blank only DuckDB takes for one) there is none: nothing is said.
+_FIRST_WORD = re.compile(r"(?:[\s(;]|--[^\r\n]*|/\*(?:(?!/\*|\*/).)*+\*/)*+(\w+)", re.DOTALL)
+_QUOTE_OR_COMMENT = re.compile(r"""['"$\0]|--|/\*""")  # where a ";" may end no statement
+_ONE_STATEMENT = re.compile(r"\w[^;]*")  # not a blank only DuckDB takes for one, after a ";"
+
+
+def refuse_other_statements(sql: str) -> None:
+    """Refuse SQL that plainly is not one SELECT, by its first word and its semicolons.
+
+    This much is said before a price is quoted. The SQL is parsed where it runs
+    (``validate_select``), so what else is wrong with it is found there.
+    """
+    text = _statement(sql)
+    if not _QUOTE_OR_COMMENT.search(text):
+        count = len(_ONE_STATEMENT.findall(text))
+        if count > 1:
+            raise _several(count)
+    first = _FIRST_WORD.match(text)
+    if first is not None and first[1].lower() not in _SELECTS:
+        raise _no_select(first[1][:64].upper())
+
+
+def validate_select(sql: str) -> str:
+    text = _statement(sql)
     try:
-        statements = duckdb.extract_statements(text)
+        statements = _statement_reader().extract_statements(text)
     except duckdb.Error as exc:
         raise QueryRejected(
             f"SQL syntax error: {str(exc).splitlines()[0]}", hint="Fix the syntax and retry."
         ) from exc
     if len(statements) != 1:
-        raise QueryRejected(
-            f"Send exactly one statement; got {len(statements)}.",
-            hint="Combine logic with CTEs (WITH ...).",
-        )
+        if not statements[0].query:  # DuckDB's own: it looks a PIVOT's values up in a type it makes
+            raise QueryRejected(
+                "A PIVOT has to list its values.",
+                hint="Name them after IN: PIVOT data ON region IN ('North', 'South') "
+                "USING sum(units).",
+            )
+        raise _several(len(statements))
     if statements[0].type != duckdb.StatementType.SELECT:
-        raise QueryRejected(
-            f"Only read-only SELECT queries are allowed; got {statements[0].type.name}.",
-            hint="Use SELECT (CTEs, DESCRIBE and SUMMARIZE are fine). The data cannot be modified.",
-        )
+        raise _no_select(statements[0].type.name)
     return text
 
 

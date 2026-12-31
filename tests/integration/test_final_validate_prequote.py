@@ -323,19 +323,21 @@ async def test_a_paid_empty_body_is_refused_and_an_unpaid_one_is_still_quoted(
     )
 
 
-async def test_long_sql_is_still_checked_after_payment(
-    paid_app: kit.AppHarness, facilitator: kit.FakeFacilitator
+@pytest.mark.parametrize("sql", ["SELECT * FROM data WHERE", "SELECT ';'; DROP TABLE data"])
+async def test_sql_that_starts_as_a_select_is_checked_after_payment(
+    sql: str, paid_app: kit.AppHarness, facilitator: kit.FakeFacilitator
 ) -> None:
     # DuckDB's parser holds the GIL and is cubic on some inputs (1,600 '+' took 1.3 s, 20,000
-    # would take most of an hour), so only short SQL is parsed before the quote. Longer SQL is
-    # validated where it runs, in the job's child process: quoted, verified, refused, unpaid.
+    # would take most of an hour), so SQL is not parsed before the quote. What its first word and
+    # its semicolons do not say is found where it runs, in the job's child process: quoted,
+    # verified, refused, unpaid.
     from aimart_parquet.engine.models import ConvertOptions
     from aimart_parquet.service import SourceRef
 
     converted = await paid_app.app.state.service.convert(
         SourceRef(content_base64=B64, filename="x.csv"), ConvertOptions()
     )
-    body = {"artifact_id": converted.artifact.id, "sql": "DROP TABLE data -- " + "x" * 300}
+    body = {"artifact_id": converted.artifact.id, "sql": sql}
     quote = await paid_app.http.post("/v1/query", json=body)
     assert quote.status_code == 402
     r = await paid_app.paying.post("/v1/query", json=body)

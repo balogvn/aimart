@@ -53,8 +53,8 @@ PRICES_CSV = (
 ).encode()
 
 UNKNOWN_ARTIFACT = "Zz" * 12  # well-formed, never issued
-# Longer than service.PRECHECK_SQL_CHARS: checked where the query runs, after verification.
-LONG_DROP = "DROP TABLE data -- " + "x" * 300
+# It starts as a SELECT does: what is wrong with it is found where the query runs, after the verify.
+BROKEN_SQL = "SELECT * FROM data WHERE"
 
 
 def request_for(key: str, artifact_id: str) -> dict[str, Any]:
@@ -257,7 +257,7 @@ async def test_paid_call_succeeds_and_settles_the_quoted_amount_once(
         # inputs, ftp://, an IP literal like 127.0.0.1, short non-SELECT SQL), is now refused
         # before the quote (test_fix_money_gate.py, test_final_validate_prequote.py). These
         # pass every pre-quote check and fail on what the service finds.
-        ("query", {"artifact_id": "ARTIFACT", "sql": LONG_DROP}, 400, "query_rejected"),
+        ("query", {"artifact_id": "ARTIFACT", "sql": BROKEN_SQL}, 400, "query_rejected"),
         ("preview", {"artifact_id": "ARTIFACT", "columns": ["nope"]}, 400, "invalid_request"),
         ("convert", {"url": "http://localhost/data.csv"}, 422, "url_not_allowed"),  # at connect
         (

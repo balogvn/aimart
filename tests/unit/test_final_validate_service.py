@@ -9,13 +9,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import duckdb
 import pytest
 
 import aimart_testkit as kit
 from aimart_parquet.artifacts import build_store
+from aimart_parquet.engine import tabular
 from aimart_parquet.engine.models import ConvertOptions
 from aimart_parquet.errors import AimartError, QueryRejected
-from aimart_parquet.service import PRECHECK_SQL_CHARS, Service, SourceRef
+from aimart_parquet.service import Service, SourceRef
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -114,15 +116,25 @@ async def test_check_query_raises_what_the_query_raises(
     )
 
 
-async def test_check_query_parses_only_short_sql(settings: Settings) -> None:
+async def test_check_query_never_parses_the_sql(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # DuckDB's parser holds the GIL and is cubic on runs of '+' and '-': 1,600 characters took
     # 1.3 s, and the 20,000 the schema allows would take most of an hour in the API process.
+    # It is parsed where the query runs, whatever its length.
+    def parsed(*_: object, **__: object) -> None:
+        raise AssertionError("parsed before the quote")  # pragma: no cover - never called
+
+    monkeypatch.setattr(tabular, "validate_select", parsed)
+    monkeypatch.setattr(tabular, "_statement_reader", parsed)
+    monkeypatch.setattr(duckdb, "extract_statements", parsed)
     service = make_service(settings)
     tables = {"data": SourceRef(artifact_id=A)}
-    with pytest.raises(QueryRejected):
-        service.check_query(tables, "DROP TABLE data".ljust(PRECHECK_SQL_CHARS))
-    service.check_query(tables, "DROP TABLE data".ljust(PRECHECK_SQL_CHARS + 1))
-    service.check_query(tables, "SELECT " + "+-" * 10_000)  # returns at once: not parsed here
+    for sql in ("SELECT 1", "SELECT 1 FROM", "SELECT " + "+-" * 10_000):
+        service.check_query(tables, sql)
+    for sql in ("DROP TABLE data", "drop".ljust(20_000), "-- x\n/* y */ (( DROP", "SELEC 1"):
+        with pytest.raises(QueryRejected, match="Only read-only SELECT queries are allowed; got "):
+            service.check_query(tables, sql)
 
 
 async def test_check_query_checks_every_table_input(settings: Settings) -> None:

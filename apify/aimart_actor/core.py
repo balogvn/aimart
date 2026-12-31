@@ -66,7 +66,7 @@ from aimart_parquet.engine.models import (
 )
 from aimart_parquet.engine.tabular import validate_select
 from aimart_parquet.errors import AimartError, InputTooLarge, InvalidRequest
-from aimart_parquet.service import PRECHECK_SQL_CHARS, Service, SourceRef, internal_error
+from aimart_parquet.service import Service, SourceRef, internal_error
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -97,6 +97,7 @@ PROGRESS_PREFIX = "progress-"
 FAILURE_BUDGET_S = 120.0
 
 MAX_URLS = 20
+_PRECHECK_SQL_CHARS = 256  # of SQL parsed before anything is fetched
 MAX_FILES = 10
 # A dataset item must stay under 9 MB (docs.apify.com/storage/dataset, "Limits"); a push over
 # it fails after the query was charged. Larger query results are refused before the charge.
@@ -351,10 +352,10 @@ def parse_input(raw: object, *, max_query_rows: int) -> Plan:
         )
         return plan
     plan.query_limit = limit
-    if plan.sql is not None and len(plan.sql) <= PRECHECK_SQL_CHARS:
+    if plan.sql is not None and len(plan.sql) <= _PRECHECK_SQL_CHARS:
         # The service's own rule, before anything is fetched: one read-only SELECT. Longer SQL is
-        # parsed only where the query runs, in the job's child with a deadline, as the hosted
-        # service does (DuckDB's parser is cubic on some inputs; see PRECHECK_SQL_CHARS).
+        # parsed only where the query runs, in the job's child with a deadline (DuckDB's parser is
+        # cubic on some inputs).
         try:
             validate_select(plan.sql)
         except AimartError as exc:

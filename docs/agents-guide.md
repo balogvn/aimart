@@ -300,10 +300,13 @@ decided from the request alone:
   checked when it is fetched, after the quote. Spaces around a URL are dropped, and spaces and
   non-ASCII characters in its path or query are percent-encoded as a browser sends them
   (`my file.csv` is fetched as `my%20file.csv`).
-- SQL of up to 256 characters that is not one read-only SELECT: 400 `query_rejected`, such as
-  "Only read-only SELECT queries are allowed; got DROP.", "Send exactly one statement; got 2."
-  or "SQL syntax error: ...". Longer SQL is checked where the query runs: a paid call is
-  verified first, then refused, and not charged.
+- SQL that plainly is not one read-only SELECT: 400 `query_rejected`, with "Only read-only SELECT
+  queries are allowed; got DROP." or "Send exactly one statement; got 2.". Its first word is
+  `SELECT`, `WITH`, `FROM`, `VALUES`, `TABLE`, `PIVOT`, `PIVOT_WIDER`, `PIVOT_LONGER`, `UNPIVOT`,
+  `DESCRIBE`, `DESC`, `SHOW`, `SUMMARIZE` or `PRAGMA`. What else is wrong with SQL ("SQL syntax
+  error: ...", or "A PIVOT has to list its values.": `PIVOT data ON region IN ('North', 'South')
+  USING sum(units)`) is found where the query runs: a paid call is verified first, then refused,
+  and not charged.
 
 An unpaid empty body (or `{}`), an unpaid upload form without its file, and an unpaid MCP call
 with no arguments still get the price quote. Sent with a payment, they are refused like any

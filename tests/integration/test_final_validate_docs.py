@@ -26,9 +26,9 @@ from aimart_parquet.api.middleware import (
     SMALL_BODY_LIMIT,
 )
 from aimart_parquet.config import Settings
+from aimart_parquet.engine import tabular
 from aimart_parquet.engine.models import ConvertOptions
 from aimart_parquet.sources import ALLOWED_PORTS
-from aimart_parquet.service import PRECHECK_SQL_CHARS
 
 if TYPE_CHECKING:
     import httpx
@@ -361,8 +361,8 @@ def test_the_docs_state_the_limits_the_code_applies() -> None:
     assert (
         f"a call waits for a free one as long as its payment window leaves it ({waits})" in README
     )
-    for text in (GUIDE, README):
-        assert f"SQL of up to {PRECHECK_SQL_CHARS} characters" in text
+    for word in tabular._SELECTS:
+        assert f"`{word.upper()}`" in GUIDE
     assert f"{MAX_INT_DIGITS} digits" in GUIDE
     assert (
         f"the request body may be {JSON_BODY_LIMIT // 2**20} MB, with at most "
