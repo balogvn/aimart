@@ -418,7 +418,7 @@ async def test_deeply_nested_json_is_a_400_not_a_bare_500(
     headers = {"content-type": "application/json"}
     if paying:
         headers |= await _signature(paid_app, path, GOOD[path])
-    deep = b"[" * 200_000 + b"]" * 200_000
+    deep = b"[" * 20_000 + b"]" * 20_000
     r = await paid_app.http.post(path, content=deep, headers=headers)
     assert r.status_code == 400, r.text
     assert "payment-required" not in r.headers

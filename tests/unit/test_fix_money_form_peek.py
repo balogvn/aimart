@@ -229,12 +229,53 @@ async def test_urlencoded_fields_are_decoded_like_starlette() -> None:
     assert peek.complete
 
 
-async def test_a_bad_charset_falls_back_to_latin_1() -> None:
+@pytest.mark.parametrize(
+    ("charset", "text"),
+    [
+        *[(name, "café".encode()) for name in ("utf-8", "UTF-8", '"utf-8"', "utf8", "utf_8")],
+        *[(name, b"caf\xe9") for name in ("iso-8859-1", "ISO-8859-1", "latin1", "windows-1252")],
+        *[(name, b"caf\xe9") for name in ("ISO8859-1", "iso8859_1", "ISO_8859-1", "Latin_1")],
+        ("us-ascii", b"caf\xe9"),  # not ASCII after all: read as latin-1, as Starlette does
+    ],
+)
+async def test_a_form_is_read_in_the_charset_it_names(charset: str, text: bytes) -> None:
     h = Harness()
-    await h.run(
-        [multipart(part("note", b"caf\xe9"))], content_type=MULTIPART + "; charset=no-such-codec"
-    )
+    await h.run([multipart(part("note", text))], content_type=f"{MULTIPART}; charset={charset}")
     assert h.peeks[0].fields == {"note": "café"}
+    assert h.app_called
+
+
+@pytest.mark.parametrize("charset", ["no-such-codec", "utf-7", "utf-16", "koi8-r", ""])
+async def test_a_form_in_any_other_charset_is_refused_unread(charset: str) -> None:
+    h = Harness(answer=True)
+    await h.run(
+        [multipart(part("note", b"caf\xe9"))], content_type=f'{MULTIPART}; charset="{charset}"'
+    )
+    [peek] = h.peeks
+    assert peek.error == "The form's charset is not one this service reads: use utf-8."
+    assert peek.fields == {}
+    assert not peek.complete
+    assert not h.app_called
+
+
+async def test_a_urlencoded_form_may_name_any_charset() -> None:
+    """Its text is percent-encoded: Starlette reads it the same way whatever its charset says."""
+    h = Harness()
+    await h.run([b"x=caf%C3%A9"], content_type="application/x-www-form-urlencoded; charset=koi8-r")
+    assert h.peeks[0].fields == {"x": "café"}
+
+
+async def test_a_form_in_single_bytes_is_read_and_replayed_whole() -> None:
+    form = multipart(part("options", b'{"strict": true}'), part("note", b"caf\xc3\xa9"))
+    named = b"a-long-name=1&flag&x=caf%C3%A9"
+    for body, content_type, fields in (
+        (form, MULTIPART, {"options": '{"strict": true}', "note": "café"}),
+        (named, "application/x-www-form-urlencoded", {"a-long-name": "1", "flag": "", "x": "café"}),
+    ):
+        h = Harness()
+        await h.run(split(body, 1), content_type=content_type)
+        assert h.peeks[0].fields == fields
+        assert h.body() == body
 
 
 @pytest.mark.parametrize(

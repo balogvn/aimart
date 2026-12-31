@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcp.server.mcpserver import Extension
 from mcp_types import CallToolResult, TextContent
+from pydantic import ValidationError
 from x402 import parse_payment_payload
 from x402.schemas import PaymentPayload
 
@@ -40,7 +41,7 @@ from aimart_parquet.demand import (
     UNAVAILABLE,
     payment_outcome,
 )
-from aimart_parquet.errors import AimartError
+from aimart_parquet.errors import AimartError, problems_of, shortened
 from aimart_parquet.payments.pricing import active_operations
 
 if TYPE_CHECKING:
@@ -82,6 +83,15 @@ def _result(body: dict[str, Any]) -> CallToolResult:
     )
 
 
+def _brief(result: Any) -> Any:
+    """A free tool's answer, an error's text cut to a length somebody reads (``shortened``)."""
+    if isinstance(result, CallToolResult) and result.is_error:
+        for block in result.content:
+            if isinstance(block, TextContent):
+                block.text = shortened(block.text)
+    return result
+
+
 def _failure_code(result: object) -> str:
     """The code of a tool's error result ('invalid_input', as ``AimartError.to_dict`` writes
     it), else 'tool_error': the SDK's own errors are text alone."""
@@ -111,6 +121,8 @@ class X402McpGate(Extension):
         # arguments only after this gate has quoted and verified, so a call that could never
         # run was asked to pay first. Returns the error result to send, or None to go on.
         self.check_arguments: Callable[[str, dict[str, Any]], CallToolResult | None] | None = None
+        # The same for a free tool, by its schema alone (mcp.server.schema_checker).
+        self.check_free: Callable[[str, dict[str, Any]], CallToolResult | None] | None = None
 
     def _withhold(self, produced: list[str], reason: str) -> None:
         if self._store is not None and produced:
@@ -156,7 +168,8 @@ class X402McpGate(Extension):
             payload = parse_payment_payload(raw)
         except Exception as exc:  # noqa: BLE001 - malformed client input of any shape
             self._count(tool, REFUSED, "unreadable_payment")
-            return await self._payment_required(reqs, resource, f"Invalid payment payload: {exc}")
+            why = problems_of(exc) if isinstance(exc, ValidationError) else shortened(str(exc))
+            return await self._payment_required(reqs, resource, f"Invalid payment payload: {why}")
         if not isinstance(payload, PaymentPayload):
             self._count(tool, REFUSED, "x402_v1")
             return await self._payment_required(
@@ -190,7 +203,8 @@ class X402McpGate(Extension):
     async def intercept_tool_call(self, params: Any, ctx: Any, call_next: Any) -> Any:
         op = self.payments.tool_operation(params.name)
         if op is None:
-            return await call_next(ctx)
+            refused = self.check_free and self.check_free(params.name, params.arguments or {})
+            return refused or _brief(await call_next(ctx))
         raw = (params.meta or {}).get(PAYMENT_META_KEY)
         # A call with no arguments and no payment is a price probe: it gets the quote, as the
         # REST API quotes an empty body. Anything else is validated before it is quoted.

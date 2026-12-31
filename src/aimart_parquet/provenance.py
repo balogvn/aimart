@@ -111,7 +111,30 @@ def build_manifest(
     }
 
 
+# More than build_manifest ever writes: 8 fields, each a short text or a number.
+_MAX_FIELDS = 64
+_MAX_TEXT = 4_096
+_MAX_BITS = 64
+
+
+def _could_be_ours(manifest: dict[str, Any]) -> bool:
+    """Whether ``build_manifest`` can have written it. What it cannot was never signed here."""
+
+    def short(value: object) -> bool:
+        if isinstance(value, str):
+            return len(value) <= _MAX_TEXT
+        if isinstance(value, int):
+            return value.bit_length() <= _MAX_BITS
+        return value is None or isinstance(value, float)
+
+    return len(manifest) <= _MAX_FIELDS and all(
+        short(name) and short(value) for name, value in manifest.items()
+    )
+
+
 def verify(public_key_b64: str, manifest: dict[str, Any], signature_b64: str) -> bool:
+    if not _could_be_ours(manifest):
+        return False
     try:
         key = MLDSA65PublicKey.from_public_bytes(unb64(public_key_b64))
         key.verify(unb64(signature_b64), canonical(manifest), CONTEXT)

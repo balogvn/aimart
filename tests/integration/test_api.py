@@ -538,6 +538,8 @@ def test_client_ip() -> None:
         "client": ("10.0.0.3", 1),
     }
     assert client_ip(split, trust_forwarded_for=True) == "8.8.8.8"  # repeated headers join
+    long = {"headers": [(b"x-forwarded-for", b"a" * 10_000)]}
+    assert client_ip(long, trust_forwarded_for=True) == "a" * 64  # it is kept: no address is longer
     empty: dict[str, Any] = {"headers": [(b"x-forwarded-for", b" , ")], "client": ("1.2.3.4", 1)}
     assert client_ip(empty, trust_forwarded_for=True) == "1.2.3.4"
     assert client_ip({"headers": []}, trust_forwarded_for=False) == "unknown"

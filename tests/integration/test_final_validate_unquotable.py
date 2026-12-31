@@ -162,7 +162,7 @@ UNREADABLE: list[tuple[str, bytes, str]] = [
     (
         "long-int",
         f'{{"artifact_id": "{A}", "sql": "SELECT 1", "limit": {"1" * 5000}}}'.encode(),
-        "JSON integer longer than 4300 digits",
+        "JSON integer longer than 100 digits",
     ),
 ]
 
@@ -204,7 +204,7 @@ async def test_long_encoding_names_are_refused_without_a_codec_lookup(
     monkeypatch.setattr(codecs, "lookup", spy)
     before = _cached_name_bytes()
     for _ in range(4):
-        name = "x" + secrets.token_hex(512 * 1024)  # 1 MiB, a fresh cache miss every time
+        name = "x" + secrets.token_hex(256 * 1024)  # 512 KiB, a fresh cache miss every time
         body = {"content_base64": kit.b64(CSV), "options": {"encoding": name}}
         r = await paid_app.http.post("/v1/convert", json=body)
         error = _refused(r, 400, "invalid_request", facilitator)

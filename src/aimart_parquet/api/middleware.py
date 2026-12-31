@@ -14,11 +14,13 @@ import logging
 import math
 import secrets
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import quote, unquote_plus
 
+from mcp_types import PARSE_ERROR, JSONRPCRequest, jsonrpc_message_adapter
+from pydantic import ValidationError
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import MultipartParser, QuerystringParser, parse_options_header
 from starlette.datastructures import Headers
@@ -67,8 +69,8 @@ def client_ip(scope: Scope, *, trust_forwarded_for: bool, trusted_hops: int = 1)
     if trust_forwarded_for:
         values = [v for k, v in scope.get("headers", []) if k == b"x-forwarded-for"]
         hops = [h.strip() for h in b",".join(values).decode("latin-1").split(",") if h.strip()]
-        if hops:
-            return hops[-min(max(1, trusted_hops), len(hops))]
+        if hops:  # an address has 45 characters at most, and what is kept of a header is short
+            return hops[-min(max(1, trusted_hops), len(hops))][:64]
     client = scope.get("client")
     return str(client[0]) if client else "unknown"
 
@@ -178,36 +180,92 @@ class AccessLogMiddleware:
                 )
 
 
+MCP_PATH = "/mcp"
+# Three times a request for a capability with every field full, its formats named in 32 characters.
+SMALL_BODY_LIMIT = 64 * 1024
+# The most commas and opening brackets one JSON body may hold: each starts a field or a list item.
+# A convert whose expected_schema gives 2,000 columns every property holds about 12,000, the longest
+# SQL there is up to 20,000, and bytes sent as base64 none.
+MAX_JSON_ITEMS = 25_000
+_ITEM = (b",", b"[", b"{")
+# The same characters written as escapes. The MCP SDK reads a list or an object sent as a string
+# ("tables": "{...}") as JSON a second time, and there an escape is the character itself.
+_ESCAPED_ITEM = tuple(rf"\u00{code}".encode() for code in ("2c", "2C", "5b", "5B", "7b", "7B"))
+_CUT_ESCAPE = 5  # bytes of an escape one piece of a body may end with
+
+
+class _ItemCounter:
+    """Counts what a JSON body holds as its pieces go by, before anything reads it as JSON."""
+
+    def __init__(self) -> None:
+        self.items = 0
+        self._tail = b""
+
+    def feed(self, piece: bytes) -> None:
+        # UTF-16 or UTF-32, which json.loads reads too: ASCII between zeros. Some other letters
+        # count there as well, such as U+5B57, a byte of which is "[".
+        if b"\0" in piece:
+            piece = piece.replace(b"\0", b"")
+        self.items += sum(piece.count(mark) for mark in _ITEM)
+        joined = self._tail + piece  # the tail is too short to hold a whole escape: none twice
+        if b"\\u00" in joined:
+            self.items += sum(joined.count(escape) for escape in _ESCAPED_ITEM)
+        self._tail = joined[-_CUT_ESCAPE:]
+
+
 class BodyLimitMiddleware:
-    """413 any request body over the limit, whether or not it declares Content-Length."""
+    """413 any request body over the limit, whether or not it declares Content-Length.
+
+    ``small_paths`` take a few short fields, so ``SMALL_BODY_LIMIT`` at most. Every body but an
+    upload's (a form, whose file may hold anything) also holds at most ``MAX_JSON_ITEMS``.
+    """
 
     def __init__(
-        self, app: ASGIApp, *, default_limit: int, upload_limit: int, upload_paths: tuple[str, ...]
+        self,
+        app: ASGIApp,
+        *,
+        default_limit: int,
+        upload_limit: int,
+        upload_paths: tuple[str, ...],
+        small_paths: tuple[str, ...] = (),
     ) -> None:
         self.app = app
         self.default_limit = default_limit
-        self.upload_limit = upload_limit
         self.upload_paths = upload_paths
+        self.limits = {
+            **dict.fromkeys(small_paths, SMALL_BODY_LIMIT),
+            **dict.fromkeys(upload_paths, upload_limit),
+        }
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        limit = self.upload_limit if scope.get("path") in self.upload_paths else self.default_limit
+        path = scope.get("path", "")
+        limit = self.limits.get(path, self.default_limit)
         for key, value in scope.get("headers", []):
             if key == b"content-length" and value.isdigit() and int(value) > limit:
-                await _too_large(send, limit)
+                await _refuse_body(send, path, _too_large(limit))
                 return
         received = 0
-        too_large = False
+        counter = None if path in self.upload_paths else _ItemCounter()
+        refused: Refusal | None = None
 
         async def limited() -> Message:
-            nonlocal received, too_large
+            nonlocal received, refused
+            if refused is not None:  # asked again: the rest of a body that has come never does
+                return {"type": "http.disconnect"}
             message = await receive()
             if message["type"] == "http.request":
-                received += len(message.get("body", b""))
+                piece = message.get("body", b"")
+                received += len(piece)
                 if received > limit:
-                    too_large = True
+                    refused = _too_large(limit)
+                elif counter is not None:
+                    counter.feed(piece)
+                    if counter.items > MAX_JSON_ITEMS:
+                        refused = _TOO_MANY_ITEMS
+                if refused is not None:
                     return {"type": "http.disconnect"}
             return message
 
@@ -215,32 +273,215 @@ class BodyLimitMiddleware:
 
         async def guarded_send(message: Message) -> None:
             nonlocal response_started
-            # Once the body is over the limit, the app's reply to our disconnect (FastAPI's 400
+            # Once the body is over a limit, the app's reply to our disconnect (FastAPI's 400
             # "error parsing the body") is dropped and the caller gets 413 instead — unless the
             # app had already started its response, which can no longer be replaced.
-            if too_large and not response_started:
+            if refused is not None and not response_started:
                 return
             if message["type"] == "http.response.start":
                 response_started = True
             await send(message)
 
         await self.app(scope, limited, guarded_send)
-        if too_large and not response_started:
-            await _too_large(send, limit)
+        if refused is not None and not response_started:
+            await _refuse_body(send, path, refused)
 
 
-async def _too_large(send: Send, limit: int) -> None:
-    await _send_json(
-        send,
-        413,
-        {
-            "error": {
-                "code": "input_too_large",
-                "message": f"Request body exceeds {limit // (1024 * 1024)} MB.",
-                "hint": "Pass a url instead of inline content, or use /v1/convert/upload.",
-            }
-        },
+class Refusal(NamedTuple):
+    """Why a body is refused, and what to do instead."""
+
+    message: str
+    hint: str
+    code: str = "input_too_large"
+    status: int = 413
+    rpc: int = -32600  # what JSON-RPC calls it: a message it cannot take
+
+
+def _too_large(limit: int) -> Refusal:
+    whole_mb = limit >= 1024 * 1024
+    size = f"{limit // (1024 * 1024)} MB" if whole_mb else f"{limit // 1024} KB"
+    hint = (
+        "Pass a url instead of inline content, or use /v1/convert/upload."
+        if whole_mb
+        else "This address takes a few short fields. Send a file to /v1/convert."
     )
+    return Refusal(f"Request body exceeds {size}.", hint)
+
+
+_LONG_SCHEMA = "If expected_schema is what is long, shorten its names or leave it out."
+_TOO_MANY_ITEMS = Refusal(
+    f"Request body holds more than {MAX_JSON_ITEMS:,} commas and brackets.",
+    "Send a file as base64 in content_base64, by its url, or to /v1/convert/upload, not as JSON "
+    f"or plain text. {_LONG_SCHEMA}",
+)
+
+
+async def _refuse_body(send: Send, path: str, refusal: Refusal) -> None:
+    """Over MCP as a JSON-RPC error: of an answer with a status of 400 or more, a client shows its
+    caller nothing else. It has no id: the message was not taken for one."""
+    message, hint, code, status, rpc = refusal
+    error: dict[str, object] = {"code": code, "message": message, "hint": hint}
+    body: dict[str, object] = {"error": error}
+    if path == MCP_PATH:
+        shown = {"code": rpc, "message": f"{message} {hint}", "data": error}
+        body = {"jsonrpc": "2.0", "id": None, "error": shown}
+    await _send_json(send, status, body)
+
+
+MAX_INT_DIGITS = 100  # of one whole number in a JSON body: the longest a field takes has 19
+
+
+class LongNumber(ValueError):
+    """A JSON body holds a whole number of more than ``MAX_INT_DIGITS`` digits."""
+
+
+def whole_number(digits: str) -> int:
+    """``json.loads``'s ``parse_int``, for a body from a caller."""
+    if len(digits.lstrip("-")) > MAX_INT_DIGITS:
+        msg = f"JSON integer longer than {MAX_INT_DIGITS} digits"
+        raise LongNumber(msg)
+    return int(digits)
+
+
+MAX_NAME = 256  # characters of one name in a JSON body: the longest it takes, a table's, has 63
+MAX_TEXT = 1024 * 1024  # characters of all its names and texts beside content_base64
+# What an MCP message may hold around a tool's arguments: characters, and values (each text,
+# number, list and object). A paid call has about 1,100 characters in 40 values there.
+MAX_ENVELOPE = 256 * 1024
+MAX_ENVELOPE_VALUES = 1_000
+
+
+def text_refusal(
+    value: object, *, file: object = None, around_call: bool = False
+) -> Refusal | None:
+    """The refusal of a body, read as JSON, that holds more text than a call needs, or None.
+
+    ``file`` is the one text that may be as long as the body: its ``content_base64``.
+    ``around_call``: ``value`` is an MCP message without its tool's arguments.
+    """
+    text = -len(file) if isinstance(file, str) else 0
+    values = 0
+    unread: list[object] = [value]
+    while unread:
+        held = unread.pop()
+        values += 1
+        if isinstance(held, str):
+            text += len(held)
+        elif isinstance(held, list):
+            unread.extend(held)
+        elif isinstance(held, dict):
+            unread.extend(held.values())
+            for name in held:
+                if len(name) > MAX_NAME:
+                    return Refusal(
+                        f"Request body holds a name longer than {MAX_NAME} characters.",
+                        "The longest name there is to send, a table's, has 63.",
+                    )
+                text += len(name)
+    if around_call:
+        if text <= MAX_ENVELOPE and values <= MAX_ENVELOPE_VALUES:
+            return None
+        return Refusal(
+            f"Request body holds more than {MAX_ENVELOPE // 1024} KB of text, or "
+            f"{MAX_ENVELOPE_VALUES:,} values, beside a tool's arguments.",
+            "A file goes in the arguments. Leave out what the call can do without, such as an "
+            "icon in clientInfo.",
+        )
+    if text <= MAX_TEXT:
+        return None
+    return Refusal(
+        f"Request body holds more than {MAX_TEXT // (1024 * 1024)} MB of text beside "
+        "content_base64.",
+        "Send one file as base64, in the top-level content_base64, and any other by its url. "
+        f"{_LONG_SCHEMA}",
+    )
+
+
+_NOT_WHOLE = Refusal("The body did not arrive whole.", "Send it again.", "invalid_request", 400)
+_NOT_JSON = Refusal(
+    "The body is not valid JSON.", "Send one JSON-RPC message in UTF-8.", "invalid_request", 400
+)._replace(rpc=PARSE_ERROR)
+_NO_MESSAGE = Refusal(
+    "The body is not a JSON-RPC message.",
+    'Send one object with "jsonrpc": "2.0", a method, params as an object, and an id if it is a '
+    "request.",
+    "invalid_request",
+    400,
+)
+
+
+def _message_refusal(raw: bytes) -> Refusal | None:
+    """Why an MCP message is not given to the SDK, or None.
+
+    It is no message, holds a number longer than any field takes, or too much text
+    (``text_refusal``). A tool call's arguments may hold what a REST body may, their
+    content_base64 being the file. Of a list or an object sent as a text of JSON, what it holds
+    counts, as the SDK reads it.
+    """
+    try:
+        message = json.loads(raw, parse_int=whole_number)
+        read = jsonrpc_message_adapter.validate_python(message, by_name=False)
+    except LongNumber as exc:
+        return _long_number(exc)
+    except ValidationError:
+        return _NO_MESSAGE
+    except (ValueError, RecursionError):
+        return _NOT_JSON
+    arguments: object = None
+    if isinstance(read, JSONRPCRequest) and read.method == "tools/call" and read.params:
+        params = dict(read.params)
+        if isinstance(params.get("name"), str) and isinstance(params.get("arguments"), dict):
+            arguments = params.pop("arguments")
+            message = {**message, "params": params}
+    refusal = text_refusal(message, around_call=True)
+    if refusal is not None or not isinstance(arguments, dict):
+        return refusal
+    for name, held in arguments.items():
+        if isinstance(held, str) and held.lstrip().startswith(("{", "[")):
+            try:
+                arguments[name] = json.loads(held, parse_int=whole_number)
+            except LongNumber as exc:
+                return _long_number(exc)
+            except (ValueError, RecursionError):
+                pass  # a text to the SDK too
+    return text_refusal(arguments, file=arguments.get("content_base64"))
+
+
+def _long_number(exc: LongNumber) -> Refusal:
+    return Refusal(f"{exc}.", "Send it as a text, if a field takes one.", "invalid_request", 400)
+
+
+class MessageLimit:
+    """Refuse an MCP message the SDK should not be given (``_message_refusal``)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        pieces: list[bytes] = []
+        more = True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                # As for the REST routes (_body_check): nobody is left to read this, or
+                # BodyLimitMiddleware puts its 413 in its place, but it is an answer.
+                await _refuse_body(send, MCP_PATH, _NOT_WHOLE)
+                return
+            pieces.append(message.get("body", b""))
+            more = message.get("more_body", False)
+        raw = b"".join(pieces)
+        pieces.clear()
+        refusal = _message_refusal(raw)
+        if refusal is not None:
+            await _refuse_body(send, MCP_PATH, refusal)
+            return
+        whole: list[Message] = [{"type": "http.request", "body": raw, "more_body": False}]
+        del raw
+
+        async def replay() -> Message:
+            return whole.pop() if whole else await receive()
+
+        await self.app(scope, replay, send)
 
 
 class RateLimitMiddleware:
@@ -337,11 +578,21 @@ class FormPeek:
     error: str | None = None  # not a well-formed form: the route could only answer 400
 
 
-def _decode(raw: bytes, charset: str) -> str:
+# The charsets a form may name for its text. Starlette decodes a form with whatever codec its
+# caller names, so the route would too: one this list does not hold is refused here.
+FORM_CHARSETS = frozenset(
+    {
+        *("utf-8", "utf8", "us-ascii", "ascii", "iso-8859-1", "iso8859-1", "latin-1", "latin1"),
+        *("windows-1252", "cp1252"),
+    }
+)
+
+
+def _decode(raw: bytes | bytearray, charset: str) -> str:
     """As Starlette decodes multipart names and values."""
     try:
         return raw.decode(charset)
-    except (UnicodeDecodeError, LookupError):
+    except UnicodeDecodeError:
         return raw.decode("latin-1")
 
 
@@ -356,11 +607,11 @@ class _FormReader:
     def __init__(self, content_type: str) -> None:
         self.peek = FormPeek()
         kind, params = parse_options_header(content_type)
-        self._charset = params.get(b"charset", b"utf-8").decode("latin-1")
+        self._charset = params.get(b"charset", b"utf-8").decode("latin-1").strip().lower()
         self._header_name = b""
         self._header_text = b""
         self._disposition = b""
-        self._name = b""
+        self._name: bytes | bytearray = b""
         self._value = bytearray()
         self._is_file = False
         self._file_bytes = 0  # of the file part being read
@@ -372,6 +623,9 @@ class _FormReader:
         self._multipart = kind == b"multipart/form-data"
         self._parser: MultipartParser | QuerystringParser | None = None
         if self._multipart:
+            if self._charset.replace("_", "-") not in FORM_CHARSETS:  # to Python, the same names
+                self.peek.error = "The form's charset is not one this service reads: use utf-8."
+                return
             boundary = params.get(b"boundary")
             if not boundary:
                 return  # an error once there is a body; an empty one is still a price probe
@@ -430,7 +684,7 @@ class _FormReader:
         self._header_name = b""
         self._header_text = b""
         self._disposition = b""
-        self._name = b""
+        self._name = bytearray()
         self._value = bytearray()
         self._is_file = False
         self._file_bytes = 0
@@ -513,7 +767,7 @@ class _FormReader:
             self.peek.fields[name] = _decode(bytes(self._value), self._charset)
 
     def _field_name(self, data: bytes, start: int, end: int) -> None:
-        self._name += data[start:end]
+        self._name += data[start:end]  # a bytearray (_part_begin): in place, piece by piece
         self._check_size()
 
     def _field_end(self) -> None:
@@ -564,7 +818,7 @@ class FormPeekMiddleware:
             await self.app(scope, receive, send)
             return
         reader = _FormReader(content_type)
-        buffered: list[Message] = []
+        buffered: deque[Message] = deque()
         read = 0
         disconnected = False
         last: int | None = None  # the field open when peek_bytes had been read
@@ -590,6 +844,6 @@ class FormPeekMiddleware:
             return
 
         async def replay() -> Message:
-            return buffered.pop(0) if buffered else await receive()
+            return buffered.popleft() if buffered else await receive()
 
         await self.app(scope, replay, send)
