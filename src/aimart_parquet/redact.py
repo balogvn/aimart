@@ -35,8 +35,9 @@ DEEPEST = 16  # levels of an object or array searched: a deeper one is taken out
 _JWT = r"eyJ[\w-]*(?:\.[\w-]+){0,2}"
 # Whole (its header and its claims, both JSON), one is taken out wherever it starts, glued to
 # what comes before it ('Bearer%20eyJ..', '\x1b[31meyJ..'): nothing else holds '.eyJ' after
-# an 'eyJ'.
-_WHOLE_JWT = r"eyJ[\w-]*\.eyJ[\w-]*(?:\.[\w-]+)?"
+# an 'eyJ'. Its header can hold 'eyJ' too (an object in it, or chance): up to four times here,
+# which bounds how far on each start is read.
+_WHOLE_JWT = r"eyJ(?:(?:(?!eyJ)[\w-])*+eyJ){0,4}(?:(?!eyJ)[\w-])*+\.eyJ[\w-]*(?:\.[\w-]+)?"
 # Where any other starts: not inside a word, or after an escape that ends in a letter or a
 # digit, as in a JSON body quoted as text ('\neyJ', 'éeyJ') or a URL ('%22eyJ'). 'eyJ'
 # inside a word ('apiKeyJwt', 'surveyJson', a base58 signature) is not one.
