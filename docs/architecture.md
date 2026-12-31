@@ -11,7 +11,7 @@ flowchart LR
 
     subgraph app["ASGI app (api/app.py)"]
         direction TB
-        mw["AccessLog → RateLimit → BodyLimit → FormPeek<br/>(api/middleware.py)"]
+        mw["AccessLog → RateLimit → BodyLimit → WholeBody → FormPeek<br/>(api/middleware.py)"]
         rest["REST routes /v1/*<br/>behind the x402 HTTP middleware"]
         mcp["MCP /mcp (mcp/server.py)<br/>initialize + tools/list free<br/>tools/call via X402McpGate"]
         disc["free: /pricing /llms.txt /.well-known/*<br/>/openapi.json /v1/verify downloads"]
@@ -50,8 +50,13 @@ flowchart LR
    and brackets of a JSON body (at most 25,000), while the body streams. How long its names and
    texts may be (`text_refusal`) is checked once it is read as JSON: by `_body_check` for REST, by
    `MessageLimit` for MCP, which gives the SDK only what it has read as a JSON-RPC message.
-   `FormPeekMiddleware` reads up to 1 MiB of an upload form, so its `options` can be checked
-   before the quote, then replays it unchanged.
+   `WholeBodyMiddleware` takes a `POST` in once all of its body is here: it waits on disk
+   past 64 KB, for at most 120 s. Bodies over 256 KB and paid calls, whose answers are held
+   until they are settled and sent, go in 4 at a time (`places_for`), which is what the
+   instance's memory is planned for; over MCP, `MessageLimit` sees the payment. A caller who
+   leaves while it waits is neither run nor charged. An unpaid upload form goes in with its
+   first 2 MB, all that its quote needs. `FormPeekMiddleware` reads up to 1 MiB of an upload
+   form, so its `options` can be checked before the quote, then replays it unchanged.
 2. **Payment gate.** A request that can only fail is refused before any quote: an invalid
    REST body or form is a 400 (`_body_check`, `_form_check` in `api/app.py`), invalid MCP tool
    arguments an `isError` result (`argument_checker`), and a tool this deployment does not

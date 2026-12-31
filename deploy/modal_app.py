@@ -8,8 +8,8 @@ Modal builds image definitions lazily, and inside a container the deployed defin
 
 Shape, mirroring the Cloud Run service (deploy.yml):
 
-* A quarter of a CPU core and 512 MiB reserved, up to 2 GiB used, 4 concurrent requests, and
-  exactly one container, kept running (``MIN_CONTAINERS``). Modal bills the higher of what a container reserves and
+* A quarter of a CPU core and 512 MiB reserved, up to 2 GiB used, and exactly one container,
+  kept running (``MIN_CONTAINERS``). Modal bills the higher of what a container reserves and
   what it uses for every second it is up, so the reservation is what an idle container costs:
   about $0.016 an hour here. The first deploy reserved a whole core and 2 GiB (Cloud Run's
   shape, where CPU is billed only during requests): $0.063 an hour awake, which spent the
@@ -19,6 +19,9 @@ Shape, mirroring the Cloud Run service (deploy.yml):
   day, each wake-up made its first caller wait about 7 s for the start, and the wake-ups cost
   about as much (about $0.45 a day). Kept running, it also deletes expired outputs within a
   minute or two instead of at the next wake-up (docs/privacy.md).
+* Up to ``MAX_INPUTS`` requests at once, where Cloud Run gets 4. The app itself decides how many
+  of them may hold much memory (``api/middleware.py``, ``WholeBodyMiddleware``): the rest wait,
+  on this container's local disk, for the last of their body or for a place.
 * Stored outputs on the Volume ``aimart-artifacts`` (background commits every few seconds and a
   final one at shutdown), so a download link outlives the container's scale-down. The Volume's
   version is the workspace's default: nothing here needs hard links on it.
@@ -56,6 +59,7 @@ ARTIFACT_DIR = "/artifacts"
 UV_VERSION = "0.13.0"  # as in ci.yml and the Dockerfile
 HTTP_LIMIT_S = 150  # Modal's limit for one web request before it redirects (303)
 MIN_CONTAINERS = 1  # one container always up: no cold start for the first caller (see above)
+MAX_INPUTS = 100  # requests at once: every wait the app allows, and room for quotes beside them
 SCALEDOWN_S = 60  # idle seconds before a container beyond MIN_CONTAINERS stops
 # What the container reserves is billed whenever it is up; what it uses beyond that is billed
 # only while it is used (a job's seconds). The limit is the 2 GiB the job caps are sized for.
@@ -160,7 +164,7 @@ secrets = [
     volumes={ARTIFACT_DIR: volume},
     secrets=secrets,
 )
-@modal.concurrent(max_inputs=4)
+@modal.concurrent(max_inputs=MAX_INPUTS)
 @modal.asgi_app(label=LABEL)
 def web() -> Any:
     from aimart_parquet.api.app import create_app  # noqa: PLC0415 - exists in the image only

@@ -244,7 +244,8 @@ jobs:
           # flight, which is what keeps an idle service inside the free tier. max-instances=1 is
           # the cost ceiling's first line; the budget/spend cap is the second (deploy/README.md).
           # concurrency=4 lets cheap 402s and reads interleave with the two heavy job slots
-          # (AIMART_MAX_CONCURRENT_JOBS=2 answers 503 beyond that, unsettled).
+          # (AIMART_MAX_CONCURRENT_JOBS=2 answers 503 beyond that, unsettled). Not Modal's 100
+          # (deploy/modal_app.py): a body on its way waits on disk, and /tmp is memory here.
           # timeout=300 is the payment window (payments.PAYMENT_WINDOW_S, set in config.py, the
           # x402 max_timeout_seconds): a paid call may wait for a slot, download its inputs and
           # run its job inside it (Settings.queue_wait_for). At 120 s the front end answered 504

@@ -208,10 +208,12 @@ Module docstrings explain the why; read the one you are about to change.
   route does not declare, and `options` or `output_format` sent as a file part, and the route
   refuses a part FormPeek did not see; `_body_check` refuses a body field sent in a paid
   route's query string, which FastAPI would drop), `middleware.py`
-  (access log, rate limit, body
-  limit, `FormPeekMiddleware`: reads up to 1 MiB of an upload form before the payment
-  middleware, and a field still open there to its end, applying Starlette's form limits (1 MiB a
-  field, 1000 fields, 1000 files) and noting empty file parts, then replays it unchanged),
+  (access log, rate limit, body limit, `WholeBodyMiddleware`: gives the app a `POST` once all
+  of its body is here, large ones and paid calls a few at a time (over MCP `MessageLimit` sees
+  the payment), and an unpaid upload form with its first 2 MB, `FormPeekMiddleware`: reads up
+  to 1 MiB of an upload form before the payment middleware, and a field still open there to its
+  end, applying Starlette's form limits (1 MiB a field, 1000 fields, 1000 files) and noting
+  empty file parts, then replays it unchanged),
   `discovery.py`
   (`/llms.txt`, server card, pricing, `retention_policy()`: the one data-retention statement,
   and for crawlers `/robots.txt` and `/.well-known/glama.json`, equal to the root `glama.json`;
@@ -765,8 +767,9 @@ a decimal point has no thousands group ('398.53' prices) reads its '16.469' kg a
 tab file whose EU amounts ('96.076,50') sit beside H.MM times ('6.48') reads counts '43.445' as
 43.445: the dialect's reading, as at 07fa450, with the note that says it was assumed (the same
 evidence also comes from versions and times, which made right counts wrong). An
-MCP tool call whose HTTP client disconnected is still settled when it succeeds: the gate has no
-view of the connection (REST checks it before settling). In PDFs, a different table after a table's
+MCP tool call whose HTTP client disconnected once it had begun is still settled when it succeeds:
+the gate has no view of the connection (REST checks it before settling; a call that still waits
+for its place is dropped on both). In PDFs, a different table after a table's
 last row on a continuation page is appended to it (strict xfail
 `unit/test_final_data_pdf_next_page.py::test_a_different_table_after_the_last_row_is_not_appended`:
 its only sign, a row naming every typed column, is also what a first suppressed row such as
@@ -887,6 +890,10 @@ after a rollback, and overwrite the file. `output_formats` counts every conversi
 paid or not: one whose settlement then failed, or whose caller left, is counted too (the script,
 deploy/README.md and privacy.md say so); counting where the payment layer commits a call's
 outputs would count only sales.
+Known gaps of `WholeBodyMiddleware`: a burst of paid calls whose turn takes over 30 s to come is
+served in part, the rest told to retry (503 `busy`, not charged): of 14 converts of 10 s at once, 8.
+Of over 32 honest uploads that each need more than a second, the slowest are told the same. Any
+unpaid body over 256 KB needs a place too, for its quote.
 Known gaps of `payments` (0.5.0, counted from that deploy on): a paying agent's first, unpaid
 request is a quote, so each payment is counted twice (`quoted`, then what became of it), and
 an agent that pays without asking first is not (the script says so). On REST a reason is read
@@ -900,8 +907,11 @@ ignores unknown keys). A request refused before the payment layer sees it (the b
 the other signals count what those were refused for. Nor is a paid path with a slash at its end:
 the SDK quotes "/v1/convert/" and verifies a payment for it, but no route takes it, so it ends
 in an unsettled 404 (or, before the first real paid path starts the payment layer, in the SDK's
-500); on 2026-12-21 only our own smoke test asked for one. The SDK answers a v1 payment sent as
-PAYMENT-SIGNATURE with a 500 (it fails to read it), counted as `refused: x402_v1`. Accepted
+500); on 2026-12-21 only our own smoke test asked for one. What `WholeBodyMiddleware` refuses
+is counted with its code (`busy`, `timeout`, `client_disconnected`), but for a paid MCP message
+over 256 KB that gets no place: nobody has read it, so nobody knows that it pays. The SDK
+answers a v1 payment sent as PAYMENT-SIGNATURE with a 500 (it fails to read it), counted as
+`refused: x402_v1`. Accepted
 by design: a number of at most 4 digits is kept in a reason (`erc3009`, `permit2_2612` need it;
 so a $0.002 or $0.005 price, 2000 or 5000 units, can be), as is an address cut into words of at
 most 5 hex digits, which only a facilitator could write. A saved surface is checked on load for

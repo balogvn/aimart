@@ -27,6 +27,7 @@ import pytest
 import yaml
 
 import aimart_testkit as kit
+from aimart_parquet.api import middleware
 from aimart_parquet.artifacts import build_store
 from aimart_parquet.config import PAYMENT_WINDOW_S, SETTLE_MARGIN_S, Settings
 from aimart_parquet.demand import CapabilityRequest, DemandSignals
@@ -86,6 +87,38 @@ def test_the_longest_paid_call_fits_modals_request_limit() -> None:
         # can still move the money).
         assert call + 2 * settings.facilitator_timeout_s + RESPONSE_S <= limit, (job, call)
         assert call + SETTLE_MARGIN_S <= PAYMENT_WINDOW_S  # Payments._check_payment_window
+
+
+def test_a_call_that_brings_its_data_may_wait_for_a_place_first() -> None:
+    """A paid call or a large body may wait ``PLACE_WAIT_S`` before the app takes it in. A call
+    that names a url may then need more than the limit, but only if its download, its job and its
+    settle all take the longest they may."""
+    limit = _constants()["HTTP_LIMIT_S"]
+    settings = _modal_settings()
+    around = middleware.PLACE_WAIT_S + 2 * settings.facilitator_timeout_s + RESPONSE_S
+    for job in (settings.convert_timeout_s, settings.query_timeout_s, settings.quantum_timeout_s):
+        assert around + settings.queue_wait_for(job) + job <= limit, job
+    query = settings.query_timeout_s + 5  # may still join a table by its url
+    assert around + settings.queue_wait_for(query) + settings.fetch_timeout_s + query <= limit
+    # And a body that is let in at the last moment leaves time for a call of the usual length.
+    assert limit - middleware.ARRIVE_S >= 30
+
+
+def test_the_host_runs_more_at_once_than_can_be_waiting() -> None:
+    """Every wait the app allows, together, leaves room for price quotes and health checks."""
+    source = APP.read_text(encoding="utf-8")
+    assert source.count("@modal.concurrent(max_inputs=MAX_INPUTS)") == 1
+    # For the rest of a body; in the app with a place; for a place there.
+    places = middleware.places_for(_modal_settings().max_concurrent_jobs)
+    waiting = middleware.MAX_SLOW + places + middleware.MAX_WAITING
+    assert waiting + 10 <= _constants()["MAX_INPUTS"]
+
+
+def test_cloud_run_lets_in_no_more_than_its_memory_holds() -> None:
+    """Its /tmp is memory: every body there, whole or on its way, counts against the 2 GiB."""
+    flags = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+    places = middleware.places_for(_modal_settings().max_concurrent_jobs)
+    assert re.findall(r"--concurrency=(\d+)", flags) == [str(places)]
 
 
 def test_an_idle_container_is_cheap_enough_to_be_awake_all_month() -> None:

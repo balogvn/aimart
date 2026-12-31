@@ -1,13 +1,14 @@
 """Pure-ASGI middleware: what a host may leave out of a request, request IDs and access logs,
-body-size caps, per-client rate limits, and a look at an upload form's small fields before the
-payment middleware quotes it.
+body-size caps, bodies taken in whole, per-client rate limits, and a look at an upload form's
+small fields before the payment middleware quotes it.
 
-Pure ASGI (not BaseHTTPMiddleware) so request bodies stream through untouched — the multipart
-upload route must spool to disk, not buffer 50 MB in memory.
+Pure ASGI (not BaseHTTPMiddleware) so request bodies pass through in pieces: a 50 MB upload is
+spooled to disk, never held in memory.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -16,14 +17,16 @@ import secrets
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import quote, unquote_plus
 
-from mcp_types import PARSE_ERROR, JSONRPCRequest, jsonrpc_message_adapter
+import anyio
+from mcp_types import INTERNAL_ERROR, PARSE_ERROR, JSONRPCRequest, jsonrpc_message_adapter
 from pydantic import ValidationError
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import MultipartParser, QuerystringParser, parse_options_header
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, UploadFile
 
 from aimart_parquet.engine.detect import START_BYTES
 
@@ -410,8 +413,212 @@ _NO_MESSAGE = Refusal(
 )
 
 
-def _message_refusal(raw: bytes) -> Refusal | None:
-    """Why an MCP message is not given to the SDK, or None.
+# What a host is told to run at once (deploy/modal_app.py) leaves room for all of these.
+ARRIVE_S = 120.0  # for a body to come whole and get its place: Modal ends a request after 150 s
+PROMPT_S = 1.0  # a body that is here within this is never one of the slow ones
+MAX_SLOW = 32  # bodies still coming after PROMPT_S
+IN_MEMORY = 64 * 1024  # of one body while it comes: the rest waits on disk
+PIECE_BYTES = 1024 * 1024  # of a body given to the app at a time
+LARGE_BODY = 256 * 1024
+MAX_WAITING = 48  # requests that wait, whole, for a place (``places_for``)
+PLACE_WAIT_S = 30.0  # what a call that brings its data has left of Modal's 150 s
+PLACE = "aimart.place"  # where a request's scope holds its ``_Place``
+PAYMENT_META_KEY = "x402/payment"  # payments/mcp_gate.py reads it there
+_TOO_SLOW = Refusal(
+    "The body took too long to arrive.",
+    "Send it again, or put the file at a url and send that. You were not charged.",
+    "timeout",
+    408,
+)
+_FULL = Refusal(
+    "The server is at capacity.",
+    "Retry in a few seconds; you were not charged.",
+    "busy",
+    503,
+    INTERNAL_ERROR,
+)
+_LEFT = Refusal(  # nobody reads it but the access log, as payments' ClientDisconnected
+    "The client disconnected before the response was ready.",
+    "Retry the call; you were not charged.",
+    "client_disconnected",
+    499,
+)
+
+
+def places_for(jobs: int) -> int:
+    """How many large bodies and paid calls are in the app at once: what its memory is planned
+    for. For each job slot a call that runs and one that is verified, settled or sent."""
+    return max(4, 2 * jobs)
+
+
+@dataclass(eq=False)
+class _Coming:
+    """A body on its way."""
+
+    wait: anyio.CancelScope
+    since: float
+    received: int = 0
+    let_go: bool = False
+
+
+class _Place:
+    """One request's claim to a place (``places_for``), kept until the request is over."""
+
+    def __init__(self, places: anyio.CapacityLimiter, receive: Receive) -> None:
+        self.since = time.monotonic()
+        self._places = places
+        self._receive = receive  # the host's: a BaseHTTPMiddleware's own hears nothing here
+        self._heard: Message | None = None
+        self._held = False
+
+    async def take(self) -> Refusal | None:
+        """Wait for a place, or say why there is none: too many wait already, none came free in
+        time, or the caller has left. Over MCP nothing asks later, and it would be charged."""
+        if self._held:
+            return None
+        if self._places.statistics().tasks_waiting >= MAX_WAITING:
+            return _FULL
+        with anyio.move_on_after(min(PLACE_WAIT_S, self.since + ARRIVE_S - time.monotonic())):
+            async with anyio.create_task_group() as waiting:
+                waiting.start_soon(self._leaves, waiting.cancel_scope)
+                await self._places.acquire_on_behalf_of(self)
+                self._held = True
+                waiting.cancel_scope.cancel()
+        if self._heard is not None and self._heard["type"] == "http.disconnect":
+            return _LEFT
+        return None if self._held else _FULL
+
+    async def _leaves(self, waiting: anyio.CancelScope) -> None:
+        self._heard = await self._receive()
+        if self._heard["type"] == "http.disconnect":
+            waiting.cancel()
+
+    async def receive(self) -> Message:
+        """What the host says next, or said while the request waited: the rest of a form."""
+        if self._heard is None:
+            return await self._receive()
+        heard, self._heard = self._heard, None
+        return heard
+
+    def give_back(self) -> None:
+        if self._held:
+            self._places.release_on_behalf_of(self)
+
+
+class WholeBodyMiddleware:
+    """Take a request in once all of its body is here, and few at a time that hold much memory.
+
+    The app's memory is planned for few requests (``places_for``), and a host may run many more
+    at once (deploy/modal_app.py). So a body waits here until it is whole, on disk past
+    ``IN_MEMORY``. ``MAX_SLOW`` bodies may take their time over it: of more than that, the one
+    that comes slowest is let go. A large body then needs a place, and so does a paid call, whose
+    answer (64 MB at most) is held until it is settled and sent. Over MCP a payment shows once the
+    message is read, so ``MessageLimit`` takes the place. A quote for a small body needs none.
+
+    An unpaid form for one of ``quoted_forms`` goes in with its first ``FORM_START`` bytes: the
+    app reads no more of it (``FormPeekMiddleware``) before it quotes.
+
+    ``unserved`` is told of each paid call refused here, where it came and the refusal's code, but
+    for a large MCP message without a place: nobody has read it yet.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        places: int = 4,
+        paying: Callable[[Scope], bool] | None = None,
+        quoted_forms: tuple[str, ...] = (),
+        unserved: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.app = app
+        self.paying = paying or (lambda _scope: False)
+        self.quoted_forms = quoted_forms
+        self.unserved = unserved
+        self._slow: set[_Coming] = set()
+        self._places = anyio.CapacityLimiter(places)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":  # nothing reads another's body
+            await self.app(scope, receive, send)
+            return
+        place = scope[PLACE] = _Place(self._places, receive)
+        paying = self.paying(scope)
+        quoted = not paying and scope["path"] in self.quoted_forms
+        try:
+            with SpooledTemporaryFile(max_size=IN_MEMORY) as spool:
+                body = UploadFile(spool, size=0)  # type: ignore[arg-type]  # as Starlette calls it
+                enough = FORM_START if quoted else math.inf
+                refusal, more = await self._collect(receive, body, place.since, enough)
+                size = body.size or 0
+                if refusal is None and (paying or size > LARGE_BODY):
+                    refusal = await place.take()
+                if refusal is None:
+                    await body.seek(0)
+                    await self.app(scope, _replay(body, size, place.receive, more=more), send)
+                else:
+                    if paying and self.unserved is not None:
+                        self.unserved(f"rest:POST {scope['path']}", refusal.code)
+                    # Nobody may be left to read it, or BodyLimitMiddleware puts its own refusal
+                    # in its place: a request is answered all the same.
+                    await _refuse_body(send, scope["path"], refusal)
+        finally:
+            place.give_back()
+
+    async def _collect(
+        self, receive: Receive, body: UploadFile, since: float, enough: float
+    ) -> tuple[Refusal | None, bool]:
+        """Read ``enough`` of the request's body into ``body``, or say why it is not here, and
+        whether more of it is to come."""
+        with anyio.move_on_after(ARRIVE_S) as wait:
+            coming = _Coming(wait, since)
+            timer = asyncio.get_running_loop().call_later(PROMPT_S, self._not_prompt, coming)
+            try:
+                more = True
+                while more and coming.received < enough:
+                    message = await receive()
+                    if message["type"] != "http.request":
+                        return _NOT_WHOLE, False
+                    piece = message.get("body", b"")
+                    coming.received += len(piece)
+                    await body.write(piece)
+                    more = message.get("more_body", False)
+                return None, more
+            finally:
+                timer.cancel()
+                self._slow.discard(coming)
+        return _FULL if coming.let_go else _TOO_SLOW, False
+
+    def _not_prompt(self, coming: _Coming) -> None:
+        """``coming`` is one of the slow ones from here on. One too many, and the slowest goes."""
+        self._slow.add(coming)
+        if len(self._slow) > MAX_SLOW:
+            now = time.monotonic()
+            slowest = min(self._slow, key=lambda one: one.received / (now - one.since))
+            self._slow.discard(slowest)
+            slowest.let_go = True
+            slowest.wait.cancel()
+
+
+def _replay(body: UploadFile, size: int, receive: Receive, *, more: bool) -> Receive:
+    """``receive`` for the app: the body, then what comes after it."""
+    left: int | None = size
+
+    async def replay() -> Message:
+        nonlocal left
+        if left is None:
+            return await receive()
+        piece = await body.read(PIECE_BYTES)
+        left = left - len(piece) or None
+        if left is None:  # given out: on a host whose disk is memory it would be held twice
+            await body.close()
+        return {"type": "http.request", "body": piece, "more_body": more or left is not None}
+
+    return replay
+
+
+def _read_message(raw: bytes) -> tuple[Refusal | None, str | None]:
+    """Why an MCP message is not given to the SDK, or None, and the tool it pays for, or None.
 
     It is no message, holds a number longer than any field takes, or too much text
     (``text_refusal``). A tool call's arguments may hold what a REST body may, their
@@ -422,29 +629,33 @@ def _message_refusal(raw: bytes) -> Refusal | None:
         message = json.loads(raw, parse_int=whole_number)
         read = jsonrpc_message_adapter.validate_python(message, by_name=False)
     except LongNumber as exc:
-        return _long_number(exc)
+        return _long_number(exc), None
     except ValidationError:
-        return _NO_MESSAGE
+        return _NO_MESSAGE, None
     except (ValueError, RecursionError):
-        return _NOT_JSON
+        return _NOT_JSON, None
     arguments: object = None
+    pays_for: str | None = None
     if isinstance(read, JSONRPCRequest) and read.method == "tools/call" and read.params:
         params = dict(read.params)
-        if isinstance(params.get("name"), str) and isinstance(params.get("arguments"), dict):
+        tool, meta = params.get("name"), params.get("_meta")
+        if isinstance(tool, str) and isinstance(params.get("arguments"), dict):
             arguments = params.pop("arguments")
             message = {**message, "params": params}
+        if isinstance(tool, str) and isinstance(meta, dict) and meta.get(PAYMENT_META_KEY):
+            pays_for = tool
     refusal = text_refusal(message, around_call=True)
     if refusal is not None or not isinstance(arguments, dict):
-        return refusal
+        return refusal, pays_for
     for name, held in arguments.items():
         if isinstance(held, str) and held.lstrip().startswith(("{", "[")):
             try:
                 arguments[name] = json.loads(held, parse_int=whole_number)
             except LongNumber as exc:
-                return _long_number(exc)
+                return _long_number(exc), pays_for
             except (ValueError, RecursionError):
                 pass  # a text to the SDK too
-    return text_refusal(arguments, file=arguments.get("content_base64"))
+    return text_refusal(arguments, file=arguments.get("content_base64")), pays_for
 
 
 def _long_number(exc: LongNumber) -> Refusal:
@@ -452,27 +663,29 @@ def _long_number(exc: LongNumber) -> Refusal:
 
 
 class MessageLimit:
-    """Refuse an MCP message the SDK should not be given (``_message_refusal``)."""
+    """Refuse an MCP message the SDK should not be given (``_read_message``), or that pays and
+    gets no place (``WholeBodyMiddleware``)."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, unserved: Callable[[str, str], None] | None = None) -> None:
         self.app = app
+        self.unserved = unserved
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         pieces: list[bytes] = []
         more = True
         while more:
             message = await receive()
-            if message["type"] != "http.request":
-                # As for the REST routes (_body_check): nobody is left to read this, or
-                # BodyLimitMiddleware puts its 413 in its place, but it is an answer.
-                await _refuse_body(send, MCP_PATH, _NOT_WHOLE)
-                return
             pieces.append(message.get("body", b""))
             more = message.get("more_body", False)
         raw = b"".join(pieces)
         pieces.clear()
-        refusal = _message_refusal(raw)
+        refusal, pays_for = _read_message(raw)
+        place: _Place | None = scope.get(PLACE)
+        if refusal is None and pays_for and place is not None:
+            refusal = await place.take()
         if refusal is not None:
+            if pays_for and self.unserved is not None:
+                self.unserved(f"mcp:{pays_for}", refusal.code)
             await _refuse_body(send, MCP_PATH, refusal)
             return
         whole: list[Message] = [{"type": "http.request", "body": raw, "more_body": False}]
@@ -519,7 +732,10 @@ class RateLimitMiddleware:
         return allowed, retry
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("path") in self.exempt:
+        if scope["type"] != "http" or (
+            # Only as a health check asks for it: a POST is taken in whole before its 405.
+            scope.get("path") in self.exempt and scope.get("method") in ("GET", "HEAD")
+        ):
             await self.app(scope, receive, send)
             return
         allowed, retry = self.allow(
@@ -549,6 +765,9 @@ FORM_TYPES = ("multipart/form-data", "application/x-www-form-urlencoded")
 # its 400 {"detail": "Part exceeded maximum size of 1024KB."} had no code or hint, and came
 # after the payment middleware had quoted the upload and, paid, verified it.
 MAX_FIELD_BYTES = 1024 * 1024
+PEEK_BYTES = 1024 * 1024  # what FormPeekMiddleware reads of a form
+# All it can read: a field still open there goes on for MAX_FIELD_BYTES at most.
+FORM_START = PEEK_BYTES + MAX_FIELD_BYTES + 64 * 1024
 MAX_FIELDS = 1000
 MAX_FILES = 1000
 
@@ -798,7 +1017,7 @@ class FormPeekMiddleware:
         *,
         paths: tuple[str, ...],
         check: Callable[[Scope, FormPeek], Response | None],
-        peek_bytes: int = 1024 * 1024,
+        peek_bytes: int = PEEK_BYTES,
     ) -> None:
         self.app = app
         self.paths = paths

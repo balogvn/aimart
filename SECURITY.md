@@ -117,6 +117,9 @@ interrupts DuckDB at the deadline, and file paths are scrubbed from error messag
 - Body limits: 16 MB for JSON and MCP requests, 64 KB for the free `/v1/verify` and
   `/v1/feedback`, and the input cap plus 1 MB for multipart uploads. These are enforced while
   streaming, whether or not `Content-Length` is declared.
+- A `POST` is given to the application once all of its body is here, within 120 s; an unpaid upload
+  form, which only gets a price, once its first 2 MB are. Until then it is held on disk past its
+  first 64 KB. Bodies over 256 KB and calls that carry a payment go in 4 at a time.
 - Limits on what a JSON or MCP body holds: 25,000 commas and brackets, names of 256 characters,
   whole numbers of 100 digits, and 1 MB of names and texts beside `content_base64` (in an MCP
   message, 256 KB or 1,000 values beside the tool's arguments). They apply before anything is

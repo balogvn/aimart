@@ -3,6 +3,7 @@
 Layering, outermost first:
 
     AccessLog -> RateLimit -> BodyLimit -> InternalError (typed 500 for any other exception)
+      -> WholeBody (a POST once its body is here, large ones and paid calls a few at a time)
       -> FormPeek (upload form fields, read and replayed)
       -> x402 payment middleware (REST /v1 routes only)
       -> FastAPI routes | MCP app for whatever no route takes (/mcp, paid per tool via extension)
@@ -15,8 +16,8 @@ FastAPI only validates inside the route, after the 402, so an agent signed a pay
 request that could only fail. After the schema, the body's ``precheck`` asks the service what
 it would refuse from the body alone (``Service.check_input`` / ``check_query``). MCP does the
 same through ``argument_checker``. The upload form's small fields are read for the same check
-by ``FormPeekMiddleware`` (``_form_check``), which sits outside the payment middleware so the
-file itself still streams to the route.
+by ``FormPeekMiddleware`` (``_form_check``), which sits outside the payment middleware and
+hands the file on to the route in pieces.
 
 Those refusals are what agents asked for and could not get, so each one is counted in the
 owner's demand report (``demand.py``): the names refused, and a refused format value, never
@@ -45,7 +46,6 @@ from fastapi.routing import APIRoute
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Send
 
 from aimart_parquet import __version__
@@ -62,6 +62,8 @@ from aimart_parquet.api.middleware import (
     MessageLimit,
     RateLimitMiddleware,
     ScopeDefaultsMiddleware,
+    WholeBodyMiddleware,
+    places_for,
     text_refusal,
     whole_number,
 )
@@ -104,7 +106,7 @@ from aimart_parquet.errors import (
 )
 from aimart_parquet.logs import configure as configure_logging
 from aimart_parquet.mcp.server import argument_checker, build_mcp, schema_checker
-from aimart_parquet.payments.pricing import BY_KEY, quantum_enabled
+from aimart_parquet.payments.pricing import BY_KEY, active_operations, quantum_enabled
 from aimart_parquet.provenance import Signer
 from aimart_parquet.quantum.models import PortfolioResult, QuantumCompressResult
 from aimart_parquet.service import Service, empty_upload, internal_error
@@ -166,7 +168,9 @@ def _wrong_method(method: str, allow: str, base_url: str, *, about: str = "") ->
     )
 
 
-def _mcp_entry(mcp_app: ASGIApp, base_url: str) -> ASGIApp:
+def _mcp_entry(
+    mcp_app: ASGIApp, base_url: str, unserved: Callable[[str, str], None] | None
+) -> ASGIApp:
     """The MCP app, which takes a POST of its address (``MessageLimit``), and no other method.
 
     A client may GET the address to hear what a server says unasked. This one says nothing
@@ -174,7 +178,7 @@ def _mcp_entry(mcp_app: ASGIApp, base_url: str) -> ASGIApp:
     such a server answer 405, and its clients then carry on without the stream; the SDK opened
     one all the same, silent until the client or the host's time limit ended it.
     """
-    posted = MessageLimit(mcp_app)
+    posted = MessageLimit(mcp_app, unserved)
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         # rstrip: the MCP app's route also matches the address with a line break after it.
@@ -354,6 +358,18 @@ _FORM_CHECKS: dict[str, Callable[[FormPeek, DemandSignals], None]] = {
 }
 
 
+def _count_unserved(settings: Settings, demand: DemandSignals) -> Callable[[str, str], None]:
+    """What counts a paid call refused before the payment middleware, or the MCP gate, saw it."""
+    ops = active_operations(settings)
+    sold = {f"rest:{op.route}" for op in ops} | {f"mcp:{op.tool}" for op in ops}
+
+    def unserved(surface: str, reason: str) -> None:
+        if surface in sold:  # else no route's or tool's, only as its caller wrote it
+            demand.payment(surface, payment_outcome(NOT_CHARGED, reason))
+
+    return unserved
+
+
 def _form_check(
     app: FastAPI, paying: Callable[[Scope], bool], demand: DemandSignals
 ) -> tuple[tuple[str, ...], Callable[[Scope, FormPeek], JSONResponse | None]]:
@@ -475,12 +491,7 @@ def _body_check(
         model = models.get(key)
         if model is None:
             return None
-        try:
-            raw = await request.body()  # Starlette replays it to the route
-        except ClientDisconnect:
-            # Nobody is left to read this, or BodyLimitMiddleware puts its 413 in its place. It
-            # is an answer all the same: without one a payment would be verified next.
-            return _invalid_body([{"loc": (), "msg": "The body did not arrive whole"}])
+        raw = await request.body()  # whole (WholeBodyMiddleware); Starlette replays it to the route
         if not paying and _price_probe(raw):
             return None
         if not raw:
@@ -861,23 +872,36 @@ def create_app(
 
     # After every paid route: _body_check and _form_check read app.routes here. One declared later
     # is served and paywalled, but quoted for a body that can only fail.
+    paying: Callable[[Scope], bool] | None = None
+    unserved: Callable[[str, str], None] | None = None
+    form_paths: tuple[str, ...] = ()
     if pay is not None:
+        unserved = _count_unserved(settings, demand)
         from aimart_parquet.payments import carries_payment  # noqa: PLC0415 - loaded with pay
+
+        def paying(scope: Scope) -> bool:
+            return carries_payment(Request(scope))
 
         app.middleware("http")(
             pay.http_middleware(prevalidate=_body_check(app, service), store=store, demand=demand)
         )
-        form_paths, form_check = _form_check(
-            app, lambda scope: carries_payment(Request(scope)), demand
-        )
+        form_paths, form_check = _form_check(app, paying, demand)
         # Added after the payment middleware, so it runs before it (and inside BodyLimit).
         app.add_middleware(FormPeekMiddleware, paths=form_paths, check=form_check)
 
     # What no route takes: /mcp, and a 404 for the rest. It was a mount at "/", which matches
     # every path in full, so a route asked for with the wrong method was that 404 too, and the
     # router never got to its 405.
-    app.router.default = _mcp_entry(mcp_app, settings.public_base_url)
+    app.router.default = _mcp_entry(mcp_app, settings.public_base_url, unserved)
 
+    # Inside BodyLimit, whose 413 needs no whole body.
+    app.add_middleware(
+        WholeBodyMiddleware,
+        places=places_for(settings.max_concurrent_jobs),
+        paying=paying,
+        quoted_forms=form_paths,
+        unserved=unserved,
+    )
     app.add_middleware(InternalErrorMiddleware)
     app.add_middleware(
         BodyLimitMiddleware,

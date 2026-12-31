@@ -310,10 +310,12 @@ decided from the request alone:
 
 An unpaid empty body (or `{}`), an unpaid upload form without its file, and an unpaid MCP call
 with no arguments still get the price quote. Sent with a payment, they are refused like any
-other request that can only fail. A tool this deployment does not serve is a free "Unknown
-tool" error. For `/v1/convert/upload`, put the `options` and `output_format` parts before the
-`file` part: only the fields that start in the first 1 MiB of the form are checked before the
-quote (the route refuses a later bad one itself, after the payment is verified, unpaid).
+other request that can only fail. With a file over about 190 KB, ask for the price this way: a
+body over 256 KB can have to wait for its turn, even for a quote. A tool this deployment does
+not serve is a free "Unknown tool" error. For `/v1/convert/upload`, put the `options` and
+`output_format` parts before the `file` part: only the fields that start in the first 1 MiB of
+the form are checked before the quote (the route refuses a later bad one itself, after the
+payment is verified, unpaid).
 
 | code | HTTP | what to do |
 |---|---:|---|
@@ -324,10 +326,11 @@ quote (the route refuses a later bad one itself, after the payment is verified, 
 | `input_too_large` | 413 | something is over a limit, and the message says which (list below) |
 | `unsupported_format` | 415 | pass `options.format`, or convert to a supported format |
 | `invalid_input`, `schema_violation`, `fetch_failed`, `url_not_allowed`, `query_failed` | 422 | read `message` and `hint`. `url_not_allowed` means a URL that is not http(s), is malformed, uses a port other than 80, 443, 8080 or 8443, or reaches a private address |
-| `busy` | 503 | "The server is at capacity.": every job slot was taken for as long as a call waits for one (what its payment window leaves it: 60 s to convert, 165 s to inspect or preview, 160 s to query), or too many calls were already waiting; retry after a few seconds. "The server's output storage is full right now: stored outputs are kept until they expire, and outputs of calls still settling until they settle.": retry when the hint says, "Retry in about N minutes, when enough stored outputs have expired, ..." with `details.retry_after_s` (up to the artifact TTL on a server without a bucket), or "Retry in a minute" when outputs still settling hold the space; or send a smaller extract |
+| `busy` | 503 | "The server is at capacity.": every job slot was taken for as long as a call waits for one (what its payment window leaves it: 60 s to convert, 165 s to inspect or preview, 160 s to query), or too many calls were already waiting, or a paid call or a body over 256 KB waited 30 s for its turn, or of more than 32 requests that were slow to arrive this was the slowest; retry after a few seconds. "The server's output storage is full right now: stored outputs are kept until they expire, and outputs of calls still settling until they settle.": retry when the hint says, "Retry in about N minutes, when enough stored outputs have expired, ..." with `details.retry_after_s` (up to the artifact TTL on a server without a bucket), or "Retry in a minute" when outputs still settling hold the space; or send a smaller extract |
 | `storage_unavailable` | 503 | the output could not be stored, read back or linked ("Could not store the output file."): retry in a minute |
 | `payments_unavailable` | 503 | "The payment facilitator is unreachable.", on REST and MCP alike: retry shortly |
 | `timeout` | 504 | send a smaller file or a simpler query |
+| `timeout` | 408 | "The body took too long to arrive.": a request has 120 s to arrive whole. Send it again, or put the file at a `url` |
 | `internal_error` | 500 | an unexpected failure, never charged; the message names only its type, as in "Internal error (KeyError).". Retry, and report it if it persists |
 
 The `input_too_large` messages, and what to change (numbers are the defaults):
