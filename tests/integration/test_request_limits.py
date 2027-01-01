@@ -712,10 +712,12 @@ async def test_a_tool_names_the_first_arguments_it_does_not_take(paid_app: kit.A
     )
 
 
+# The paid one was query_parquet with as many bad names in ``tables``. Since version 2.4 the SDK
+# stops at the first bad item of a dict or a list (the test after this one), not of a model.
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [
-        ("query_parquet", {"sql": "SELECT 1", "tables": {f"NAME {i}": 0 for i in range(1_500)}}),
+        ("convert_to_parquet", {"url": URL, "options": {f"name_{i}": 0 for i in range(1_500)}}),
         ("request_capability", {"request": {f"name_{i}": 0 for i in range(1_500)}}),
     ],
     ids=["paid", "free"],
@@ -740,6 +742,16 @@ async def test_a_tool_error_stays_short(
         "request.name_0",
         "  Extra inputs are not permitted [type=extra_forbidden]",
     ]
+
+
+async def test_many_bad_table_names_get_a_short_error(paid_app: kit.AppHarness) -> None:
+    arguments = {"sql": "SELECT 1", "tables": {f"NAME {i}": 0 for i in range(1_500)}}
+    async with kit.mcp_over_http(paid_app.app) as client:
+        result = await client.call_tool("query_parquet", arguments)
+    assert result.is_error
+    lines = result.content[0].text.splitlines()  # type: ignore[union-attr]
+    assert lines[1] == "tables.NAME 0.[key]"
+    assert len(lines) <= 62  # a title, 30 problems of two lines, and how many more there are
 
 
 @pytest.mark.parametrize("tool", ["convert_to_parquet", "request_capability"], ids=["paid", "free"])
