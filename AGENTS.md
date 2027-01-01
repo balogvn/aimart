@@ -711,14 +711,14 @@ each test's docstring has the incident.
   answered `GET /supported` with a 502 (a Cloudflare page); the SDK's `initialize()` stops at
   the first facilitator that raises, so `Payments.ensure_initialized()` failed as a whole
   though the second answered: every paid call a 503, the deploy's smoke test red. And a
-  network no facilitator offered was a bare 500 on every paid route. `Payments._initialize`
+  network no facilitator offered was a bare 500 on every paid route. `Payments._ask`
   now asks each facilitator itself (10 s each, at once), skips one that fails with a warning
   naming its URL and the error's type (never the message: the SDK puts the response body in
-  it), and hands the SDK only those that answered (`_Answered`). A 402 quotes only networks
-  some facilitator lists as x402 v2 'exact' (`Payments.served`, not `accepted`); none at all
-  is the typed 503, asked again on the next request; a skipped one is asked again every
-  `RETRY_SKIPPED_S`, never by a request that carries a payment. Never call the SDK's
-  `initialize()` on the real clients, and never build a quote from `accepted` once
+  it), and `_take_in` hands the SDK only those that answered (`_Answered`). A 402 quotes only
+  networks some facilitator lists as x402 v2 'exact' (`Payments.served`, not `accepted`); none
+  at all is the typed 503, asked again on the next request; a skipped one is asked again every
+  `RETRY_SKIPPED_S`, in the background, never by a request that carries a payment. Never call
+  the SDK's `initialize()` on the real clients, and never build a quote from `accepted` once
   initialized. A facilitator's kind does not shape the Base quote: the SDK builds it from its
   own asset table (EIP-3009 for USDC), so prefer facilitators that list Base without
   `assetTransferMethod` (`integration/test_fix_facilitator_init.py`,
@@ -760,6 +760,22 @@ each test's docstring has the incident.
   test fails when an SDK upgrade renames a private helper `LenientSettleClient` stands on;
   `integration/test_fix_settle_docs.py`). A `FakeFacilitator` returns SDK models and so can
   only answer in the SDK's schema: test a facilitator's wording with `kit.wire_facilitator`.
+- **Quotes that waited for facilitators they did not need.** On 2026-12-30, 12 of the live
+  service's 3,755 quotes took 10 s and 218 others 0.4 s or more, against 0.085 s for the rest:
+  while a facilitator is skipped, one quote every `RETRY_SKIPPED_S` asked them all again and
+  waited for the slowest, though CDP, which serves Base, had answered. The round now runs in
+  the background (`Payments._start_round`): the quote that starts it is answered from what is
+  known, and the next one takes its answers in (`_take_in`). A payment does neither while
+  somebody is known to serve: the quote it answers is often the one that started the round, and
+  a Solana quote names its facilitator's fee payer. A quote waits only in the cases `_must_wait`
+  names. Work left behind a request may stop with it: Cloud Run gives a container its CPU only
+  while a request is in flight, so a round that outlasted its own deadline says nothing about
+  the facilitators, and one quote waits for the round that repeats it. Only one, and once per
+  cool-down: when each quote waited until a round ended well, callers that give up after 5 s cut
+  every one of them short, and none got a price. A test that counts who was asked waits for the
+  round first (`kit.round_over`): straight after the quote nobody has been asked yet, however
+  wrong the code. Assert "while the round runs" on the round, never on a stopwatch
+  (`integration/test_fix_quotes_do_not_wait.py`).
 
 Known gaps: ISO date formats accept 1-digit years ('1/2/3' becomes 0001-02-03); JSON timestamps
 that all carry offsets become naive UTC with no note. A semicolon file whose only evidence of

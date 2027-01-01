@@ -15,12 +15,13 @@ The server holds no private key. A facilitator submits the transfer and pays the
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import time
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import anyio
 import anyio.to_thread
@@ -104,8 +105,13 @@ DEFAULT_FACILITATORS: dict[NetworkMode, tuple[str, ...]] = {
 # a request may last on Modal, which is a dropped connection, not the typed 503.
 SUPPORTED_TIMEOUT_S = 10.0
 # How long a facilitator that failed /supported, or an accepted network nobody offered, is
-# left alone before one request asks every facilitator again (see ``ensure_initialized``).
+# left alone before a quote starts another round, which asks every facilitator again in the
+# background (see ``Payments.ensure_initialized``).
 RETRY_SKIPPED_S = 300.0
+# A round cannot last longer than SUPPORTED_TIMEOUT_S, so one that outlasts it by this much ran
+# in a process that was stopped meanwhile (Cloud Run gives a container its CPU only while a
+# request is in flight): its silences are the host's, not the facilitators'.
+ROUND_STOPPED_S = 5.0
 # How many of those rounds in a row a facilitator that answered before may fail /supported and
 # keep its place, with its last answer: its verify and settle can work while /supported does
 # not, and one 502 must not move a network to the next in the list. After them (15 minutes)
@@ -610,6 +616,16 @@ class _Answered:
         return None
 
 
+class _Round(NamedTuple):
+    """What asking every facilitator for GET /supported brought. It changes nothing by itself:
+    a request takes it in (``Payments._take_in``)."""
+
+    answers: dict[int, SupportedResponse]  # by the facilitator's place in the list
+    silent: bool  # somebody it asked did not answer
+    stopped: bool  # the host stopped the process meanwhile (ROUND_STOPPED_S)
+    waited_for: bool  # by the request that started it, for as long as its caller stayed
+
+
 def _quoted_method(scheme: Any, network: str) -> str:
     """The assetTransferMethod a quote on ``network`` names: the SDK's asset table decides."""
     extra = scheme.parse_price("$1", network).extra or {}
@@ -649,8 +665,9 @@ class Payments:
             raise ValueError(msg)
         self._check_payment_window()
         self._initialized = False
-        self._init_lock = anyio.Lock()
-        self._failed_rounds = 0  # so a request that waited behind one does not repeat it
+        self._round: asyncio.Task[_Round] | None = None  # running, or finished and not taken in
+        self._ask_again = False  # the host stopped the last round, and nobody waited for it
+        self._nobody_untold = False  # the last round left nobody to serve; no line says so yet
         self._retry_at: float | None = None  # when to ask again; None when nothing was skipped
         self._clock = time.monotonic
         self._failover = _Failover(self._now)  # tests move _clock: read it per call
@@ -725,10 +742,20 @@ class Payments:
 
         A facilitator whose GET /supported fails is skipped, and the others serve in the
         configured order. While one is skipped, or an accepted network has nobody to settle it,
-        one request every ``RETRY_SKIPPED_S`` asks them all again, so a preferred facilitator
-        that comes back serves again without a restart and a dead host is not called on every
-        request. A request that carries a payment (``paying``) never starts that round: its
-        authorization is already running out, and a quote always comes before it.
+        a round every ``RETRY_SKIPPED_S`` asks them all again, so a preferred facilitator that
+        comes back serves again without a restart and a dead host is not called on every request.
+
+        The quote that starts such a round does not wait for it: it is answered from what is
+        known, and the first quote after the round takes its answers in. That quote used to
+        wait for the slowest facilitator, needed or not: on 2026-12-30, with the one serving
+        Base up all day, two backups made 12 of 3,755 quotes take 10 s, and 218 others 0.4 s
+        or more. ``_must_wait`` names the cases in which a quote does wait.
+
+        While somebody is known to serve, a request that carries a payment (``paying``) neither
+        starts a round nor takes one in. Its authorization is already running out, and the quote
+        it answers is often the one that started the round: on Solana a quote names the fee
+        payer its facilitator gave, which the payment must match. In a process that knows nobody
+        yet it waits as a quote does: its quote came from the process before.
 
         In such a round a facilitator that answered before and fails now keeps its place with
         its last answer (``KEPT_ROUNDS`` rounds in a row, then it is dropped until it answers):
@@ -737,56 +764,118 @@ class Payments:
         Raises ``PaymentsUnavailable`` (typed, unpaid) while no accepted network can be served;
         the next request then asks again.
         """
-        if not self._due(paying):
-            return
-        seen = self._failed_rounds
-        async with self._init_lock:
-            if not self._due(paying):  # double-checked: another task may have finished meanwhile
-                return
-            if self._failed_rounds != seen:
-                # This request waited behind a round that has just failed: every waiter used
-                # to repeat it, one after the other, against the hosts that had just failed.
-                raise payments_unavailable()
+        if not (paying and self._initialized):
             try:
-                await self._initialize()
+                finished = self._finished_round()
+                if finished is not None:
+                    self._take_in(finished)
             except Exception:
-                self._failed_rounds += 1
-                raise
+                # This request did not ask for that round, and what was serving still serves.
+                log.exception("facilitator initialization failed")
+        if paying and self._initialized:  # by the round it has just taken in, perhaps
+            return
+        if not self._must_wait():
+            if self._retry_at is not None and self._clock() >= self._retry_at:
+                self._start_round(waited_for=False)
+            return
+        # Not cancelled with the request: one that leaves used to take the round with it, and
+        # the next in line began another.
+        await asyncio.wait({self._start_round(waited_for=True)})
+        waited = self._finished_round()
+        if waited is not None:  # None: another request took it in
+            self._take_in(waited)
+        if not self._initialized:
+            # Whoever waited behind a round that failed: each used to repeat it, one after the
+            # other, against the hosts that had just failed.
+            if self._nobody_untold:  # one line for all that a round's outcome refuses
+                self._nobody_untold = False
+                log.error(
+                    "no facilitator offers x402 v2 'exact' on an accepted network: paid calls "
+                    "are refused (503, unpaid) until one does",
+                    extra={"networks": [n for n, _ in self.accepted]},
+                )
+            raise payments_unavailable()
 
     def _now(self) -> float:
         return self._clock()
 
-    def _due(self, paying: bool) -> bool:
-        if not self._initialized:
-            return True
-        if paying:
-            return False
-        if any(_refused(self._facilitators[i]) for i in self._answers):
-            # A key refused since the last round (CDP, mid-call): the next quote is built
-            # without it. Its paid calls fall through to the next facilitator meanwhile.
-            return True
-        return self._retry_at is not None and self._clock() >= self._retry_at
+    def _must_wait(self) -> bool:
+        """Whether this quote waits for a round.
 
-    async def _initialize(self) -> None:
-        if self._initialized:
-            # Whatever happens below, this round is not repeated by the next request.
+        * Nobody is known to serve.
+        * A facilitator refused this service's key since the last round (CDP, mid-call): no
+          quote is built on it again. Its paid calls fall through to the next meanwhile.
+        * The host stopped the last round, which nobody waited for, and would stop the next one
+          too. A quote that waits keeps the process running, for as long as its caller stays.
+          One is enough: the others go out, and whatever comes of that round, nobody waits
+          again before the next is due.
+        """
+        return (
+            not self._initialized
+            or any(_refused(self._facilitators[i]) for i in self._answers)
+            or (self._ask_again and self._round is None)
+        )
+
+    def _start_round(self, *, waited_for: bool) -> asyncio.Task[_Round]:
+        """The round that is running, or a new one: never two at once."""
+        if self._round is None:
+            # Whatever comes of it, the next is due a cool-down after this one started.
             self._retry_at = self._clock() + RETRY_SKIPPED_S
-        fresh: dict[int, SupportedResponse] = {}
+            # asyncio's, not anyio's: it outlives the request that starts it.
+            self._round = asyncio.create_task(self._ask(waited_for=waited_for))
+        return self._round
+
+    def _finished_round(self) -> _Round | None:
+        """The round that has finished, given once: whoever gets it takes it in."""
+        if self._round is None or not self._round.done():
+            return None
+        done, self._round = self._round, None
+        return None if done.cancelled() else done.result()
+
+    async def _ask(self, *, waited_for: bool) -> _Round:
+        """GET /supported from every facilitator, at once; one warning for each that has no
+        answer."""
+        started = self._clock()
+        answers: dict[int, SupportedResponse] = {}
+        failed: list[dict[str, str]] = []
 
         async def ask(index: int, client: FacilitatorClient) -> None:
-            answer = await self._supported(client)
-            if answer is not None:
-                fresh[index] = answer
+            try:
+                with anyio.fail_after(SUPPORTED_TIMEOUT_S):
+                    # Abandoned at the deadline: the SDK's blocking GET cannot be cancelled, and
+                    # ends by itself at its own 90 s timeout.
+                    answers[index] = await anyio.to_thread.run_sync(
+                        client.get_supported, abandon_on_cancel=True
+                    )
+            except Exception as exc:  # noqa: BLE001 - HTTP status, timeout, DNS, TLS, not JSON: skip
+                # The type only. The SDK puts the response body in the message, and on
+                # 2026-11-12 that body was a Cloudflare error page.
+                url = getattr(client, "url", type(client).__name__)
+                failed.append({"facilitator": url, "error": type(exc).__name__})
 
-        # A facilitator that refused this service's key is not asked again: the key is only
-        # changed by a redeploy, which starts a new process.
-        asked = [i for i, client in enumerate(self._facilitators) if not _refused(client)]
         async with anyio.create_task_group() as tg:
-            for index in asked:
-                tg.start_soon(ask, index, self._facilitators[index])
+            for index, client in enumerate(self._facilitators):
+                # One that refused this service's key is not asked again: the key is only
+                # changed by a redeploy, which starts a new process.
+                if not _refused(client):
+                    tg.start_soon(ask, index, client)
+        stopped = self._clock() - started > SUPPORTED_TIMEOUT_S + ROUND_STOPPED_S
+        for extra in failed:
+            if stopped:  # no warning that blames a facilitator for it
+                log.info(
+                    "GET /supported failed in a round that outlasted its deadline", extra=extra
+                )
+            else:
+                log.warning("facilitator skipped: GET /supported failed", extra=extra)
+        return _Round(answers, bool(failed), stopped, waited_for)
+
+    def _take_in(self, done: _Round) -> None:
+        """Quote and settle by what a round brought: all in one go, so that no request ever
+        sees half of it."""
+        self._ask_again = done.silent and done.stopped and not done.waited_for
         for index, client in enumerate(self._facilitators):
-            if index in fresh and not _refused(client):
-                self._answers[index], self._misses[index] = fresh[index], 0
+            if index in done.answers and not _refused(client):
+                self._answers[index], self._misses[index] = done.answers[index], 0
             elif index in self._answers and _refused(client):
                 # Not KEPT_ROUNDS: a refused key does not come back by itself.
                 del self._answers[index]
@@ -795,7 +884,7 @@ class Payments:
                     getattr(client, "refusal", "it refused this service's key"),
                     extra={"facilitator": getattr(client, "url", type(client).__name__)},
                 )
-            elif index in self._answers:
+            elif index in self._answers and not done.stopped:
                 # One failed GET moved Base from the facilitator serving it to the next that
                 # answered, for 300 s or more: its last answer stands, for a while.
                 self._misses[index] += 1
@@ -815,13 +904,8 @@ class Payments:
         served = [(n, pay_to) for n, pay_to in self.accepted if routes[n] is not None]
         if not served:
             # Also when it was serving until now: a quote nobody can settle can only fail.
-            self._initialized = False
-            log.error(
-                "no facilitator offers x402 v2 'exact' on an accepted network: paid calls are "
-                "refused (503, unpaid) until one does",
-                extra={"networks": [n for n, _ in self.accepted]},
-            )
-            raise payments_unavailable()
+            self._initialized, self._nobody_untold = False, True
+            return
         server = self._new_server(answered)
         server.initialize()  # no network: each _Answered repeats the answer it already gave
         self._check_price_floors(routes)
@@ -833,27 +917,8 @@ class Payments:
                 "network left out of quotes: no facilitator offers x402 v2 'exact' on it",
                 extra={"network": network},
             )
-        missing = len(fresh) < len(asked) or len(served) < len(self.accepted)
-        self._retry_at = self._clock() + RETRY_SKIPPED_S if missing else None
-
-    async def _supported(self, client: FacilitatorClient) -> SupportedResponse | None:
-        """One facilitator's GET /supported; None, with one warning, when it has no answer."""
-        try:
-            with anyio.fail_after(SUPPORTED_TIMEOUT_S):
-                # Abandoned at the deadline: the SDK's blocking GET cannot be cancelled, and
-                # ends by itself at its own 90 s timeout.
-                return await anyio.to_thread.run_sync(client.get_supported, abandon_on_cancel=True)
-        except Exception as exc:  # noqa: BLE001 - HTTP status, timeout, DNS, TLS, not JSON: skip
-            # The type only. The SDK puts the response body in the message, and on
-            # 2026-11-12 that body was a Cloudflare error page.
-            log.warning(
-                "facilitator skipped: GET /supported failed",
-                extra={
-                    "facilitator": getattr(client, "url", type(client).__name__),
-                    "error": type(exc).__name__,
-                },
-            )
-            return None
+        if not done.silent and len(served) == len(self.accepted):
+            self._retry_at = None
 
     @staticmethod
     def _serving(answered: list[_Answered], network: str) -> _Answered | None:
@@ -890,6 +955,10 @@ class Payments:
         return self._initialized
 
     async def aclose(self) -> None:
+        if self._round is not None:  # nobody is left to take it in
+            asking, self._round = self._round, None
+            asking.cancel()
+            await asyncio.wait({asking})
         for client in self._facilitators:
             close = getattr(client, "aclose", None)
             if close is not None:

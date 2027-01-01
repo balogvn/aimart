@@ -73,7 +73,8 @@ followed from that one response:
 - While a facilitator is skipped or a network is left out, one request every 300 s asks every
   facilitator again, so a preferred one that comes back serves again without a restart and a
   dead host is not called on every request. A request that carries a payment never starts
-  that round. (What such a round may change was corrected the same day: see "After review".)
+  that round. (What such a round may change was corrected the same day: see "After review".
+  The request that starts it no longer waits for it: see the amendment of 2026-12-31.)
 - Verify and settle are unchanged: there is no failover once a payment is being verified.
 
 ### The survey
@@ -233,3 +234,39 @@ already declares the extension on every paid REST route. The original trade-off 
   (`X402VerifyPaymentRejection`, `isValid: false`); `CdpFacilitatorClient` reads that as the
   payer's answer, so the call is refused before any work, unpaid (a 402 on REST, `isError`
   on MCP), without asking xpay or resting CDP.
+
+## Amendment, 2026-12-31: a dead or slow facilitator does not hold up the quotes
+
+### Context
+
+While a facilitator is skipped, one quote every 300 s asked them all again and waited for the
+slowest. On 2026-12-30 that was 230 of the live service's 3,755 quotes: 12 took 10 s, whenever
+Dexter took the connection and never answered, and 218 took 0.4 s or more, as long as the
+slowest answer or failure. The others took 0.085 s (median). CDP, which serves Base, answered
+every time, so none of them needed to wait. httpx gives up after 5 s unless it is told
+otherwise, so a caller may never have seen a quote that took 10.
+
+### Decision
+
+- The round runs in the background. The quote that starts it is answered from what is known,
+  and the first quote after it takes its answers in, all at once.
+- While somebody is known to serve, a request that carries a payment neither starts a round nor
+  takes one in. The quote it answers is often the one that started the round, a Solana quote
+  names the fee payer its facilitator gave, and the SDK refuses a payment whose fee payer is not
+  the one it would quote now. (Another caller's quote can still take the round in between the
+  two, as before.) A payment to a process that has asked nobody yet waits for the first round,
+  as a quote does.
+- A quote still waits when no accepted network can be served, when a facilitator has refused
+  this service's key, and when the host stopped the process during the last round (Cloud Run's
+  CPU is on only while a request is in flight). Such a round counts no silence against anyone,
+  and one quote waits for the round that repeats it, never two and never twice in a cool-down.
+- Considered and not done: asking on a timer (a process that serves nobody would call four
+  hosts every five minutes, and Cloud Run stops it anyway), and asking at boot (ADR 0002).
+
+### Consequences
+
+- Good: on a host that keeps the process running, a dead or slow backup costs no quote any time.
+  On Cloud Run it can still cost one quote every 300 s, as before.
+- Bad: what a round finds counts one quote later than before. The quote that starts the round
+  in which the last facilitator is dropped is one that nobody may settle; its payment then
+  fails unpaid, as it does whenever a facilitator dies between a quote and its payment.

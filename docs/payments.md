@@ -189,7 +189,7 @@ had already verified when it started refusing:
 
 - Any 401 or 403 from CDP, on any endpoint, marks the key refused for the life of the process
   (`CdpFacilitatorClient.refused`): CDP is not asked again, the next quote is built without it
-  (the request that makes it starts a round at once, not after `KEPT_ROUNDS`), and Base goes
+  (it waits for a round, which starts at once, not after `KEPT_ROUNDS`), and Base goes
   to xpay, unlisted, until a redeploy starts a process with a key CDP accepts. A key that
   cannot be read leaves CDP out from the start with `CDP facilitator not used: ...`, which
   says what is wrong with it, never what it is.
@@ -231,9 +231,28 @@ others serve in the configured order. What follows from that:
 
 A network is never quoted unless a facilitator lists it the way it is quoted. After a 503
 the next request asks again. While a facilitator is skipped or a network is left out, one
-request every 300 seconds asks them all again (never a request that carries a payment: its
-authorization is already running out), so a facilitator that comes back serves again without
-a restart, and a dead host is not called on every request.
+quote every 300 seconds starts a round that asks them all again (never a request that carries
+a payment: its authorization is already running out), so a facilitator that comes back serves
+again without a restart, and a dead host is not called on every request.
+
+**A dead or slow facilitator does not hold up the quotes.** Such a round runs in the
+background. The quote that starts it is answered at once from what is known, and the first
+quote after it takes its answers in. A payment does neither while somebody is known to serve:
+the quote it answers is often the one that started the round, and a Solana quote names the fee
+payer its facilitator gave, which the payment must match. In three cases a quote does wait for a
+round, up to the 10 seconds:
+
+- No accepted network can be served: at the start, after a 503, and when the last round dropped
+  the last facilitator. A payment waits then too: its quote came from the process before.
+- A facilitator has refused this service's key since the last round: no quote is built on it
+  again.
+- The host stopped the process during the last round. Cloud Run gives a container its CPU only
+  while a request is in flight, so a round left in the background there can end minutes later,
+  with every deadline passed. A round that took over 15 seconds (`ROUND_STOPPED_S` more than a
+  round can last) counts no silence against a facilitator, and the next quote waits for a round
+  of its own: while its caller stays, the process keeps running. That is one quote every 300
+  seconds at most, and the others are answered at once. A host that keeps the process running
+  (Modal) never comes to this.
 
 In those rounds a network moves only on an answer. A facilitator that answered before and
 fails `/supported` now keeps its place with its last answer (its verify and settle can work

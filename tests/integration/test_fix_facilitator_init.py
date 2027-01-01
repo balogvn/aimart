@@ -274,14 +274,19 @@ async def test_a_skipped_facilitator_is_asked_again_after_the_cool_down_only(
             "/v1/inspect", json={"artifact_id": A}, headers={"PAYMENT-SIGNATURE": "bm90IGpzb24="}
         )
         assert r.status_code in {400, 402}
+        assert h.payments._round is None
         assert preferred.supported_calls == 1
-        # The next quote does, once, and the preferred facilitator serves again.
+        # The next quote starts one, and the quote after it finds the preferred facilitator
+        # serving again. Until 2026-12-31 the first of the two waited for the round
+        # (test_fix_quotes_do_not_wait).
         r = await h.http.post("/v1/inspect", json={"artifact_id": A})
         assert r.status_code == 402
+        await kit.round_over(h.payments)
         assert (preferred.supported_calls, fallback.supported_calls) == (2, 2)
         paid = await h.paying.post("/v1/convert", json=CONVERT)
         clock.now += payments_module.RETRY_SKIPPED_S * 10
         await h.http.post("/v1/inspect", json={"artifact_id": A})
+        await kit.round_over(h.payments)  # one started in the background would count by now
         # Nothing is skipped any more: nobody is asked again.
         assert (preferred.supported_calls, fallback.supported_calls) == (2, 2)
     assert paid.status_code == 200, paid.text
@@ -296,6 +301,8 @@ async def test_a_retry_that_finds_less_keeps_what_was_working(settings: Settings
     fallback.supported_error = RuntimeError("blip")  # its /supported fails; verify may not
     clock.now += payments_module.RETRY_SKIPPED_S + 1
     await payments.ensure_initialized()  # before the fix this path did not exist
+    await kit.round_over(payments)
+    await payments.ensure_initialized()  # takes the round in: until 2026-12-31 the first did
     assert payments.is_initialized()
     # Rebuilt from the answer it gave before (test_fix_facilitator_routing has the rest).
     serving = payments.server._facilitator_clients_map[kit.BASE_SEPOLIA]["exact"]
@@ -303,6 +310,7 @@ async def test_a_retry_that_finds_less_keeps_what_was_working(settings: Settings
     assert payments.served == [(kit.BASE_SEPOLIA, kit.PAY_TO_EVM)]
     assert fallback.supported_calls == 2
     await payments.ensure_initialized()  # and the failed retry starts a new cool-down
+    await kit.round_over(payments)  # one started in the background would count by now
     assert fallback.supported_calls == 2
 
 
@@ -326,8 +334,10 @@ async def test_mcp_asks_a_skipped_facilitator_again_but_not_with_a_payment(
         # the quote came from, with no round of GETs in between.
         assert paid.is_error
         assert (len(fallback.verified), fallback.settled) == (1, [])
+        assert h.payments._round is None
         assert preferred.supported_calls == 1
         await client.call_tool("inspect_parquet", {})  # a price probe
+        await kit.round_over(h.payments)
         assert preferred.supported_calls == 2
 
 
@@ -338,6 +348,7 @@ async def test_nothing_skipped_means_nobody_is_asked_again(settings: Settings) -
     await payments.ensure_initialized()
     clock.now += payments_module.RETRY_SKIPPED_S * 100
     await payments.ensure_initialized()
+    await kit.round_over(payments)  # one started in the background would count by now
     assert only.supported_calls == 1
 
 
