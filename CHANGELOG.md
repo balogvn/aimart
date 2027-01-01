@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.4](https://github.com/balogvn/aimart/compare/v0.5.3...v0.5.4) (2027-01-01)
+
+
+### Bug fixes
+
+* **api:** take requests in whole, and few at a time that hold much memory ([8793b4d](https://github.com/balogvn/aimart/commit/8793b4db180132961fae2c4b72f8ded3e434e381))
+* **api:** take requests in whole, and few at a time that hold much memory ([13c1981](https://github.com/balogvn/aimart/commit/13c1981f17f85a10e0a02a5f70451b273c23375c))
+* **payments:** answer quotes without waiting for facilitators they do not need ([01b2e1e](https://github.com/balogvn/aimart/commit/01b2e1e1b66c449b4c699bf6217d09cd795e8121))
+* **payments:** answer quotes without waiting for facilitators they do not need ([ac77ab6](https://github.com/balogvn/aimart/commit/ac77ab646ee9833e5d337ba9acc62d3273b21a6a))
+
 ## [0.5.3](https://github.com/balogvn/aimart/compare/v0.5.2...v0.5.3) (2026-12-31)
 
 
