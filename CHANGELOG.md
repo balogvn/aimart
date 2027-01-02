@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.5](https://github.com/balogvn/aimart/compare/v0.5.4...v0.5.5) (2027-01-02)
+
+
+### Bug fixes
+
+* **deps:** Bump the runtime group across 1 directory with 6 updates ([0acccf3](https://github.com/balogvn/aimart/commit/0acccf3b01e6a5c285acedba6040281a58824d70))
+* **deps:** Bump the runtime group across 1 directory with 6 updates ([82dda4a](https://github.com/balogvn/aimart/commit/82dda4aac67cd68548a872d23447686a91e88392))
+* **docker:** Bump astral-sh/uv ([469d59c](https://github.com/balogvn/aimart/commit/469d59c11c70b4442922f8da688cf4d822a229e8))
+* **docker:** Bump astral-sh/uv from 0.13.15 to 0.14.0 in the docker-base-images group across 1 directory ([b12dec3](https://github.com/balogvn/aimart/commit/b12dec3c0dc631ea1df30bea1c07596bd147d1ca))
+
 ## [0.5.4](https://github.com/balogvn/aimart/compare/v0.5.3...v0.5.4) (2027-01-01)
 
 
