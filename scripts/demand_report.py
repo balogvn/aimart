@@ -56,6 +56,7 @@ PAID_WHERE = {"rest": "REST", "mcp": "MCP tool"}
 OUTCOMES = {
     "quoted": "asked the price, sent no payment",
     "settled": "paid",
+    "paid with credit": "paid with prepaid credit",
     "unavailable": "no payment service answered: not charged",
     "interrupted": "cut short mid-call, as when the caller goes away: result withheld",
 }
@@ -79,6 +80,9 @@ REASONS = {
     "busy": "the service was full",
     "timeout": "it took too long",
     "settlement_pending": "sent but not confirmed: look the transaction up",
+    "credit_key_refused": "not a credit key this service knows, or a cancelled one",
+    "not_enough_credit": "the credit had run out, or its payment had not arrived",
+    "credit_error": "the credit could not be charged",
 }
 
 

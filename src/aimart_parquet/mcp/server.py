@@ -7,17 +7,19 @@ and what to call next — that text is the whole interface an agent sees. Result
 
 Remote mode takes ``url`` / ``content_base64`` / ``artifact_id`` inputs and is paid per call by
 the x402 extension (``payments.mcp_gate``). Local stdio mode adds ``path`` inputs and an
-``output_path``, and is free.
+``output_path``, and is free. A deployment that sells prepaid credit (``credit/``) adds the
+free ``buy_credit`` and ``check_credit``, and a ``credit_key`` argument to every paid tool.
 """
 
 # No `from __future__ import annotations`: the MCP SDK evaluates tool signatures at runtime,
 # and the parameter types below are local to build_mcp (they embed per-deployment limits).
 
+import functools
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Annotated, Any, Literal
 
-from mcp.server.mcpserver import Extension, MCPServer
+from mcp.server.mcpserver import Context, Extension, MCPServer
 from mcp_types import CallToolResult, ResourceLink, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field, ValidationError
 
@@ -31,6 +33,8 @@ from aimart_parquet.api.schemas import (
 )
 from aimart_parquet.artifacts import PARQUET_MIME
 from aimart_parquet.config import Settings
+from aimart_parquet.credit.keys import bearer_key
+from aimart_parquet.credit.service import Credit, CreditOffer, CreditStatus
 from aimart_parquet.demand import CapabilityAck, CapabilityRequest
 from aimart_parquet.engine.export import MAX_MARKDOWN_BYTES
 from aimart_parquet.engine.models import (
@@ -43,7 +47,8 @@ from aimart_parquet.engine.models import (
     TabularResult,
 )
 from aimart_parquet.errors import AimartError, InvalidRequest, problems_of
-from aimart_parquet.payments.pricing import quantum_enabled
+from aimart_parquet.payments.mcp_gate import CREDIT_KEY
+from aimart_parquet.payments.pricing import active_operations, quantum_enabled
 from aimart_parquet.quantum.models import (
     PortfolioOptions,
     PortfolioResult,
@@ -66,6 +71,13 @@ Inputs: a public http(s) `url` (best for large files), `content_base64` plus `fi
 (small files, under ~3 MB; convert_to_parquet only), or the `artifact_id` of a file converted \
 earlier. Formats: CSV/TSV, JSON/NDJSON, Excel (xlsx/xls/ods), tables in \
 digital PDFs, SPSS (sav/zsav/por), Stata (dta), SAS (sas7bdat/xpt), Parquet; optionally gzip/bz2/zip.\
+"""
+
+CREDIT_INSTRUCTIONS = """
+
+Paying: a call with no payment answers with its price. If you cannot sign x402 payments, call \
+buy_credit: it gives you a page where a person pays once, and a credit_key to send with each \
+paid call. check_credit says what is left. A call that fails is not charged.\
 """
 
 UrlArg = Annotated[
@@ -293,12 +305,11 @@ def argument_checker(
     return check
 
 
-def _price_note(price: str, *, local: bool) -> str:
-    return (
-        "Free in local mode."
-        if local
-        else f"Price: {price} USDC per successful call, paid via x402."
-    )
+def _price_note(price: str, *, local: bool, credit: bool) -> str:
+    if local:
+        return "Free in local mode."
+    also = ", or from prepaid credit with the credit_key from buy_credit" if credit else ""
+    return f"Price: {price} USDC per successful call, paid via x402{also}."
 
 
 def build_mcp(
@@ -307,12 +318,13 @@ def build_mcp(
     *,
     local_mode: bool,
     extensions: list[Extension] | None = None,
+    credit: Credit | None = None,
 ) -> MCPServer:
     server = MCPServer(
         name="aimart-parquet",
         title="AImart Parquet",
         description="Convert messy CSV/JSON/Excel/SPSS/Stata/SAS files and PDF tables to clean Parquet (and, on request, CSV, JSON, Excel or Markdown); inspect, preview and query them.",
-        instructions=INSTRUCTIONS,
+        instructions=INSTRUCTIONS + (CREDIT_INSTRUCTIONS if credit else ""),
         version=__version__,
         website_url="https://github.com/balogvn/aimart",
         extensions=extensions or [],
@@ -322,8 +334,7 @@ def build_mcp(
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True
     )
 
-    def note(price: str) -> str:
-        return _price_note(price, local=local_mode)
+    note = functools.partial(_price_note, local=local_mode, credit=credit is not None)
 
     def convert_result(result: ConvertResult) -> CallToolResult:
         extra: list[TextContent | ResourceLink] = []
@@ -621,11 +632,77 @@ rejected. Example: SELECT region, sum(units) FROM data GROUP BY 1 ORDER BY 2 DES
             return await _query(src, sql, limit, format, tables)
 
     if quantum_enabled(settings):  # keep in step with pricing.active_operations()
-        _register_quantum_tools(server, service, settings, local_mode=local_mode)
+        _register_quantum_tools(server, service, settings, note, local_mode=local_mode)
     if not local_mode and service.signer is not None:
         _register_verify_tool(server, service)
     if not local_mode:
         _register_feedback_tool(server, service)
+    return _with_credit_tools(server, settings, credit) if credit else server
+
+
+def _with_credit_tools(server: MCPServer, settings: Settings, credit: Credit) -> MCPServer:
+    """The free tools that sell credit and say what is left, and ``credit_key`` on the paid ones.
+
+    The key is declared in each paid tool's schema only: the gate takes it out of the arguments
+    before the tool is called (``X402McpGate._credit_key``), so no tool can pass it on.
+    """
+    for name in dict.fromkeys(op.tool for op in active_operations(settings)):
+        tool = server._tool_manager.get_tool(name)  # private: mcp 2.x has no public lookup
+        if tool is not None:
+            tool.parameters["properties"][CREDIT_KEY] = {
+                "type": "string",
+                "description": "Pays for this call from prepaid credit: the credit_key from "
+                "buy_credit. Leave it out to pay with x402.",
+            }
+    Key = Annotated[
+        str | None, Field(description="The credit_key from an earlier buy_credit.", max_length=100)
+    ]
+
+    def key_of(given: str | None, ctx: Context[Any, Any]) -> str | None:
+        return given or bearer_key(ctx.headers or {})
+
+    @server.tool(
+        name="buy_credit",
+        title="Buy prepaid credit",
+        description=f"""Free to call. For agents that cannot sign x402 payments: opens a page where a \
+person pays once, from 1 to {settings.credit_max_usd} US dollars in crypto from their own wallet, through a \
+Moove payment link. Returns the page to show them and a secret credit_key. Once they have paid, \
+send credit_key with each paid call and the price is taken from the credit, only when the call \
+succeeds. Ask the person first how much they want, and whether they can pay in crypto. To add to \
+credit you already have, pass its credit_key.""",
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )
+    async def buy_credit(
+        amount_usd: Annotated[
+            int, Field(ge=1, le=settings.credit_max_usd, description="Whole US dollars to buy.")
+        ],
+        ctx: Context[Any, Any],
+        credit_key: Key = None,
+    ) -> Annotated[CallToolResult, CreditOffer]:
+        caller = credit.caller(ctx.request_context.request)
+        return await _guard(
+            lambda: _wrap(credit.buy(amount_usd, key=key_of(credit_key, ctx), caller=caller))
+        )
+
+    @server.tool(
+        name="check_credit",
+        title="Check prepaid credit",
+        description="""Free. Says whether a payment made for a credit_key has arrived, how much \
+credit is left on it, and when it expires.""",
+        annotations=ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+        ),
+    )
+    async def check_credit(
+        ctx: Context[Any, Any], credit_key: Key = None
+    ) -> Annotated[CallToolResult, CreditStatus]:
+        return await _guard(lambda: _wrap(credit.check(key_of(credit_key, ctx) or "")))
+
     return server
 
 
@@ -655,11 +732,13 @@ QUANTUM_HONESTY = (
 
 
 def _register_quantum_tools(
-    server: MCPServer, service: Service, settings: Settings, *, local_mode: bool
+    server: MCPServer,
+    service: Service,
+    settings: Settings,
+    price: Callable[[str], str],
+    *,
+    local_mode: bool,
 ) -> None:
-    def price(amount: str) -> str:
-        return _price_note(amount, local=local_mode)
-
     compress_description = f"""Premium. Reduce many numeric columns to a few dimensions with \
 quantum-kernel PCA: rows are embedded by an entangling quantum feature map (IQPEmbedding), \
 compared by state fidelity, and decomposed in kernel space. Writes a new Parquet artifact with \

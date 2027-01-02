@@ -63,6 +63,7 @@ def logged(caplog: pytest.LogCaptureFixture) -> str:
         ("naïve", OTHER),
         ("two words", OTHER),
         ("sheet\n", OTHER),  # `$` matches before a final line break: fullmatch does not
+        ("aic_" + "a2" * 13, OTHER),  # a prepaid credit key: whoever reads one can spend it
         ("", OTHER),
         (7, OTHER),
     ],

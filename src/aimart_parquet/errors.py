@@ -180,6 +180,32 @@ class Busy(AimartError):
     http_status = 503
 
 
+class CreditKeyRefused(AimartError):
+    """A credit key that is not one, or was cancelled (``credit/``)."""
+
+    code = "credit_key_refused"
+    http_status = 403  # not 401: that promises a way to log in, and there are no accounts
+
+
+class NotEnoughCredit(AimartError):
+    code = "not_enough_credit"
+    http_status = 402
+
+
+class CreditUnavailable(AimartError):
+    """Credit could not be sold, read or charged: Moove or the credit books did not answer."""
+
+    code = "credit_unavailable"
+    http_status = 503
+
+
+class TooManyRequests(AimartError):
+    """The rate limit's own code (``api/middleware.py``), for a limit on one operation."""
+
+    code = "rate_limited"
+    http_status = 429
+
+
 class StorageUnavailable(AimartError):
     """The artifact store (GCS) could not be reached; the call is refused, so it is unpaid."""
 

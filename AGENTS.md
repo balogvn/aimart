@@ -69,9 +69,11 @@ Module docstrings explain the why; read the one you are about to change.
   report it. You were not charged.". `without_paths()` strips server paths from any message
   built from a library's exception text.
 - `redact.py`: credentials out of text a payer or a log line gets: "Bearer <token>", anything
-  shaped like a JWT, and what `keep_out` was given (CDP's key ID, from `CdpAuth`).
+  shaped like a JWT, a prepaid credit key, and what `keep_out` was given (CDP's key ID, from
+  `CdpAuth`; Moove's API key and webhook secret).
   `payments._Answered` cleans every facilitator answer and error with it, `payments/settle.py`
-  its readings before their length caps, and `logs.py` every line as it is written.
+  its readings before their length caps, `logs.py` every line as it is written, and `demand.py`
+  (`_clean`, `argument_name`) what an agent tells the operator, before its cuts.
 - `engine/`: the pure conversion engine. `detect.py` (magic bytes over extensions; a `%PDF-` header
   anywhere in the first 1 KB), `safety.py` (gzip/zip bomb caps; `sniff_compression` and
   `unread_compression`, the compression a file starts with, bz2 by its block magic, not 'BZh'
@@ -115,7 +117,8 @@ Module docstrings explain the why; read the one you are about to change.
   `output_format`, `options.format`, preview/query `format`; lowercased, else "(other)"); what
   each successful hosted convert returned (`output_format`, from `Service._convert`); the
   free `request_capability` tool / `POST /v1/feedback`; and what became of each request to a
-  paid route or tool (`payment`, by surface: `quoted`, `settled`, `unavailable`, `interrupted`,
+  paid route or tool (`payment`, by surface: `quoted`, `settled`, `paid with credit` (from
+  `Credit.pay_for`, which counts its own refusals too), `unavailable`, `interrupted`,
   or `refused` / `not charged` / `settle failed` with a reason, from REST's
   `payments.http_middleware` (`rest_payment_outcome`, reading the SDK's 402 and receipt headers;
   `_Answered` notes a verify or settle that raised; the upload form check counts its own
@@ -193,6 +196,16 @@ Module docstrings explain the why; read the one you are about to change.
   `LenientSettleClient` that logs every 401/403 at ERROR, and `check_key`, the deploy
   selftest's money-free key check; the key is never logged), `mcp_gate.py` (x402
   for MCP tool calls, same commit or delete), `bazaar.py` (catalog examples).
+- `credit/`: prepaid credit for agents without a wallet, bought by a person through a Moove
+  payment link. Off unless all of `credit.SETTINGS` is set on mainnet, and not live
+  ([docs/credit.md](docs/credit.md)). `service.py` (`Credit`: `buy`, `check`, `pay_for`, the one
+  place a call is charged to credit, `hear`/`work` for webhooks, `run`, the timer), `ledger.py`
+  (the books, SQLite: every method one `BEGIN IMMEDIATE` transaction), `moove.py` (the API client,
+  webhook signatures, `PaymentLink.is_for`), `keys.py`, `page.py` (what the person reads before
+  paying). `kit.FakeMoove` stands in for Moove in tests. `payments/mcp_gate.py` takes `credit_key`
+  out of a tool's arguments, and `payments.http_middleware` reads it as a bearer token. What
+  makes a tool call a paid one is asked in two places, of one function (`credit_key_of`): the
+  gate, and `MessageLimit`, which gives it its place before the SDK has it.
 - `mcp/server.py`: `build_mcp(...)`, the tools and their descriptions (the whole interface an
   agent sees). Remote: `convert_to_parquet` takes `url`/`content_base64`/`artifact_id`, every
   other tool `url`/`artifact_id`. Local: convert takes `path`/`url`/`content_base64`, the others
@@ -210,7 +223,8 @@ Module docstrings explain the why; read the one you are about to change.
   route's query string, which FastAPI would drop), `middleware.py`
   (access log, rate limit, body limit, `WholeBodyMiddleware`: gives the app a `POST` once all
   of its body is here, large ones and paid calls a few at a time (over MCP `MessageLimit` sees
-  the payment), and an unpaid upload form with its first 2 MB, `FormPeekMiddleware`: reads up
+  the payment or the credit key), and an unpaid upload form with its first 2 MB,
+  `FormPeekMiddleware`: reads up
   to 1 MiB of an upload form before the payment middleware, and a field still open there to its
   end, applying Starlette's form limits (1 MiB a field, 1000 fields, 1000 files) and noting
   empty file parts, then replays it unchanged),
@@ -219,7 +233,7 @@ Module docstrings explain the why; read the one you are about to change.
   and for crawlers `/robots.txt` and `/.well-known/glama.json`, equal to the root `glama.json`;
   no A2A agent card, as its interfaces must speak A2A: `integration/test_crawler_files.py`),
   `schemas.py`.
-- `cli.py`: `serve`, `mcp`, `convert`, `inspect`.
+- `cli.py`: `serve`, `mcp`, `convert`, `inspect`, and `credit give`/`credit cancel` for an operator.
 
 Outside `src/`: `tests/` (`aimart_testkit.py` helpers, `unit/`, `integration/`, `quantum/`),
 `scripts/smoke.py` (live 402 decoder), `scripts/demand_report.py` (the owner reads
@@ -238,7 +252,8 @@ Modal a web request may last 150 s; `tests/unit/test_modal_deploy.py` keeps paid
 
 Docs: [architecture](docs/architecture.md), [payments](docs/payments.md), [privacy](docs/privacy.md),
 [agents guide](docs/agents-guide.md), [quantum tier](docs/quantum.md),
-[discovery](docs/discovery.md), [economics](docs/economics.md), [ADRs](docs/adr/README.md),
+[discovery](docs/discovery.md), [economics](docs/economics.md),
+[prepaid credit](docs/credit.md), [ADRs](docs/adr/README.md),
 [security](SECURITY.md), [contributing](CONTRIBUTING.md).
 
 ## Conventions
@@ -278,6 +293,11 @@ Docs: [architecture](docs/architecture.md), [payments](docs/payments.md), [priva
 8. **An output nobody paid for does not stay.** Outputs stored during a paid call are
    provisional until settlement: committed when settled, deleted otherwise (error status,
    `isError`, failed settle, exception, or cancellation, which is a `BaseException`).
+9. **Credit is set, held, charged.** What an order received is *set* to the total Moove reports,
+   never added to. A price is held before the work and charged only on success, inside one
+   transaction each. Nothing is credited that is not USDC on Base, or not signed by Moove or
+   read from its API. What cannot be credited is marked for a person, and an unpaid order is
+   deleted only after Moove answered that nobody paid it (`Credit._catch_up`).
 
 ## Quantum honesty contract
 

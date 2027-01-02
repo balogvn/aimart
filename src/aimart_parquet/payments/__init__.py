@@ -11,6 +11,10 @@ an output whose result is withheld (settlement failed, or the call failed after 
 is deleted, because nobody paid for it and it would otherwise evict paying customers' files.
 
 The server holds no private key. A facilitator submits the transfer and pays the gas.
+
+A call can carry a prepaid credit key instead of a signed payment, on deployments that sell
+credit (``credit/``): the same order, with the price set aside for the verify and charged for
+the settle, in ``Credit.pay_for``.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import anyio
 import anyio.to_thread
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from x402 import x402ResourceServer
 from x402.extensions.bazaar import OutputConfig, declare_discovery_extension
 from x402.http import FacilitatorConfig
@@ -40,6 +44,7 @@ from x402.server_base import is_retryable_settlement_pending
 
 from aimart_parquet.artifacts import discard_withheld, outputs_of
 from aimart_parquet.config import PAYMENT_WINDOW_S, SETTLE_MARGIN_S, NetworkMode, Settings
+from aimart_parquet.credit.keys import bearer_key
 from aimart_parquet.demand import (
     INTERRUPTED,
     NOT_CHARGED,
@@ -50,7 +55,7 @@ from aimart_parquet.demand import (
     UNAVAILABLE,
     payment_outcome,
 )
-from aimart_parquet.errors import AimartError
+from aimart_parquet.errors import AimartError, NotEnoughCredit
 from aimart_parquet.payments import cdp
 from aimart_parquet.payments.bazaar import EXAMPLES, example_output
 from aimart_parquet.payments.mcp_gate import (
@@ -58,18 +63,19 @@ from aimart_parquet.payments.mcp_gate import (
     X402McpGate,
     payments_unavailable,
 )
-from aimart_parquet.payments.pricing import Operation, active_operations, usd_to_atomic
+from aimart_parquet.payments.pricing import Operation, active_operations, usd, usd_to_atomic
 from aimart_parquet.payments.settle import TEXT_LIMIT, LenientSettleClient
 from aimart_parquet.redact import clean_answer, redact, redact_error
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from fastapi import Request, Response
+    from fastapi import Request
     from x402 import FacilitatorClient, SettleResponse, SupportedResponse, VerifyResponse
     from x402.schemas import PaymentPayload, PaymentRequirements
 
     from aimart_parquet.artifacts import ArtifactStore
+    from aimart_parquet.credit.service import Credit
     from aimart_parquet.demand import DemandSignals
 
 log = logging.getLogger("aimart.payments")
@@ -281,6 +287,55 @@ class ClientDisconnected(AimartError):
 
     code = "client_disconnected"
     http_status = 499
+
+
+def _while_connected(
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Callable[[Request], Awaitable[Response]]:
+    """``call_next``, whose answer is a 499 when nobody is there to read it: never settled."""
+
+    async def served(req: Request) -> Response:
+        response = await call_next(req)
+        if response.status_code < 400 and await req.is_disconnected():
+            gone = ClientDisconnected(
+                "The client disconnected before the response was ready.",
+                hint="Retry the call; you were not charged.",
+            )
+            log.warning("paid response withheld: the client disconnected")
+            return JSONResponse(gone.to_dict(), status_code=gone.http_status)
+        return response
+
+    return served
+
+
+def _withhold(store: ArtifactStore | None, produced: list[str], reason: str) -> None:
+    if store is not None and produced:
+        discard_withheld(store, list(produced), reason=reason)
+
+
+async def _whole(response: Response) -> Response:
+    """A route's answer read to its end, as the SDK reads one before it settles: until then the
+    work can still fail."""
+    if response.status_code >= 400:
+        return response
+    chunks = [chunk async for chunk in response.body_iterator]  # type: ignore[attr-defined]
+    return Response(
+        content=b"".join(chunks),
+        status_code=response.status_code,
+        headers=dict(response.headers),
+        media_type=response.media_type,
+    )
+
+
+def _http_failure(response: Response) -> str | None:
+    return f"http_{response.status_code}" if response.status_code >= 400 else None
+
+
+def _quote_with_credit(quote: Response, short: NotEnoughCredit) -> JSONResponse:
+    """The SDK's 402, whose price is in its headers, with what is wrong with the credit and
+    where a person can add more as its body (the SDK's is empty)."""
+    kept = {k: v for k, v in quote.headers.items() if k not in {"content-length", "content-type"}}
+    return JSONResponse(short.to_dict(), status_code=quote.status_code, headers=kept)
 
 
 def _same_units(stated: str, quoted: str) -> bool:
@@ -1016,6 +1071,7 @@ class Payments:
         prevalidate: Callable[[Request, bool], Awaitable[Response | None]] | None = None,
         store: ArtifactStore | None = None,
         demand: DemandSignals | None = None,
+        credit: Credit | None = None,
     ) -> Callable[[Request, Callable[[Request], Awaitable[Response]]], Awaitable[Response]]:
         """The SDK middleware, built once, behind our lazy initialization.
 
@@ -1043,24 +1099,26 @@ class Payments:
         (``rest_payment_outcome``): quoted, refused and why, not charged, settled. Before, a
         refused payment was a 402 like any quote, in the logs and everywhere else. Counting
         never changes the response, and a failure to count is logged by its type alone.
+
+        With ``credit``, a request with a prepaid credit key and no x402 payment is charged to
+        its credit, before any facilitator is asked for: credit works while they are all down.
+        One its credit cannot pay is quoted like any other, and told where to add credit.
         """
         # Built here too, before any facilitator has answered: a route the SDK refuses must
         # stop the app from starting, not the first paid request.
         inner = payment_middleware(self.routes(), self.server, sync_facilitator_on_start=False)
         inner_server = self.server
-        paid = {(op.method, op.path) for op in active_operations(self.settings)}
-
-        def withhold(produced: list[str], reason: str) -> None:
-            if store is not None and produced:
-                discard_withheld(store, list(produced), reason=reason)
+        paid = {(op.method, op.path): op for op in active_operations(self.settings)}
 
         async def middleware(
             request: Request, call_next: Callable[[Request], Awaitable[Response]]
         ) -> Response:
             nonlocal inner, inner_server
-            if (request.method, request.url.path) not in paid:
+            op = paid.get((request.method, request.url.path))
+            if op is None:
                 return await inner(request, call_next)
-            paying = carries_payment(request)
+            signed = carries_payment(request)
+            paying = signed or (credit is not None and bearer_key(request.headers) is not None)
             if prevalidate is not None:
                 rejected = await prevalidate(request, paying)
                 if rejected is not None:
@@ -1070,8 +1128,12 @@ class Payments:
                             demand, request, lambda: payment_outcome(NOT_CHARGED, "invalid_request")
                         )
                     return rejected
+            served = _while_connected(call_next)
+            answer, short = await self._on_credit(credit, op, request, served)
+            if answer is not None:
+                return answer
             try:
-                await self.ensure_initialized(paying=paying)
+                await self.ensure_initialized(paying=signed)
                 if inner_server is not self.server:
                     inner_server = self.server
                     inner = payment_middleware(
@@ -1080,20 +1142,11 @@ class Payments:
             except Exception as exc:
                 if not isinstance(exc, PaymentsUnavailable):  # that one is already logged
                     log.exception("facilitator initialization failed")
+                if short is not None:  # credit needs no facilitator: it can still be added
+                    return JSONResponse(short.to_dict(), status_code=short.http_status)
                 _count_payment(demand, request, lambda: UNAVAILABLE)
                 unavailable = payments_unavailable()
                 return JSONResponse(unavailable.to_dict(), status_code=unavailable.http_status)
-
-            async def served(req: Request) -> Response:
-                response = await call_next(req)
-                if response.status_code < 400 and await req.is_disconnected():
-                    gone = ClientDisconnected(
-                        "The client disconnected before the response was ready.",
-                        hint="Retry the call; you were not charged.",
-                    )
-                    log.warning("paid response withheld: the client disconnected")
-                    return JSONResponse(gone.to_dict(), status_code=gone.http_status)
-                return response
 
             failed: list[str] = []
             noting = _FAILED.set(failed)
@@ -1101,21 +1154,54 @@ class Payments:
                 try:
                     response = await inner(request, served)
                 except BaseException as exc:
-                    withhold(produced, "handler_raised")
-                    if paying:
+                    _withhold(store, produced, "handler_raised")
+                    if signed:
                         outcome = _raised_outcome(exc)
                         _count_payment(demand, request, lambda: outcome)
                     raise
                 finally:
                     _FAILED.reset(noting)
             if response.status_code >= 400:
-                withhold(produced, f"http_{response.status_code}")
+                _withhold(store, produced, f"http_{response.status_code}")
             elif store is not None and produced:
                 store.commit(produced)
+            if short is not None:  # counted already: refused, for too little credit
+                return _quote_with_credit(response, short)
             _count_payment(demand, request, lambda: rest_payment_outcome(request, response, failed))
             return response
 
         return middleware
+
+    async def _on_credit(
+        self,
+        credit: Credit | None,
+        op: Operation,
+        request: Request,
+        served: Callable[[Request], Awaitable[Response]],
+    ) -> tuple[Response | None, NotEnoughCredit | None]:
+        """A request charged to prepaid credit (``Credit.pay_for``): its answer, or why its
+        credit cannot pay for it, which is then quoted. Neither for one that has no credit key,
+        or has an x402 payment too: an agent that signed one chose it for this call."""
+        key = bearer_key(request.headers)
+        if credit is None or key is None or carries_payment(request):
+            return None, None
+
+        async def work() -> Response:
+            return await _whole(await served(request))
+
+        price = usd_to_atomic(op.price(self.settings))
+        try:
+            response, left = await credit.pay_for(
+                key, price, f"rest:{op.route}", credit.caller(request), work, _http_failure
+            )
+        except NotEnoughCredit as exc:
+            return None, exc
+        except AimartError as exc:
+            return JSONResponse(exc.to_dict(), status_code=exc.http_status), None
+        if left is not None:
+            response.headers["AImart-Credit-Charged"] = usd(price)
+            response.headers["AImart-Credit-Left"] = usd(left)
+        return response, None
 
     # ------------------------------------------------------------------ MCP paywall
     async def mcp_requirements(
@@ -1145,9 +1231,13 @@ class Payments:
         return reqs, resource
 
     def mcp_extension(
-        self, *, store: ArtifactStore | None = None, demand: DemandSignals | None = None
+        self,
+        *,
+        store: ArtifactStore | None = None,
+        demand: DemandSignals | None = None,
+        credit: Credit | None = None,
     ) -> X402McpGate:
-        return X402McpGate(self, store=store, demand=demand)
+        return X402McpGate(self, store=store, demand=demand, credit=credit)
 
     def tool_operation(self, tool: str) -> Operation | None:
         """The paid operation behind an MCP tool, if this deployment serves it."""

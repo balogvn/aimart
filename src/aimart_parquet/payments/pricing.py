@@ -132,3 +132,16 @@ def usd_to_atomic(price: str, decimals: int = 6) -> int:
         msg = f"{price} has more precision than {decimals} decimals"
         raise ValueError(msg)
     return int(int(whole or "0") * 10**decimals + int((frac or "0").ljust(decimals, "0")))
+
+
+def atomic_to_usd(amount: int, decimals: int = 6) -> str:
+    """4980000 -> '4.98', 5000000 -> '5', 2000 -> '0.002': ``usd_to_atomic`` the other way."""
+    whole, part = divmod(amount, 10**decimals)
+    frac = f"{part:0{decimals}}".rstrip("0")
+    return f"{whole}.{frac}" if frac else str(whole)
+
+
+def usd(amount: int) -> str:
+    """An amount as people write it: 5000000 -> '$5', 4900000 -> '$4.90', 2000 -> '$0.002'."""
+    whole, _, frac = atomic_to_usd(amount).partition(".")
+    return f"${whole}.{frac.ljust(2, '0')}" if frac else f"${whole}"

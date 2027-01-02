@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from aimart_parquet.demand import (
+    CREDIT,
     INTERRUPTED,
     MAX_OUTCOMES,
     NOT_CHARGED,
@@ -102,9 +103,11 @@ def test_an_outcome_names_its_reason_only_where_it_has_one() -> None:
     assert payment_outcome(SETTLE_FAILED, None) == "settle failed: (other)"
     assert payment_outcome(REFUSED, ADDRESS) == "refused: (other)"
     assert payment_outcome("paid") == OTHER  # no such outcome
+    assert payment_outcome(CREDIT) == "paid with credit"
     assert set(OUTCOMES) == {
         QUOTED,
         SETTLED,
+        CREDIT,
         UNAVAILABLE,
         INTERRUPTED,
         REFUSED,

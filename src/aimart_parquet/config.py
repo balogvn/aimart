@@ -20,6 +20,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _EVM_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
 _SOLANA_ADDRESS = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 _PRICE = re.compile(r"^\$\d+(\.\d{1,6})?$")
+_CONTACT = re.compile(r"https://[^\s\"<>]+|[^\s@\"<>:]+@[^\s@\"<>:]+\.[^\s@\"<>:]+")
 
 # How long a caller's signed authorization stays valid (``maxTimeoutSeconds``; EIP-3009
 # validBefore). Waiting for a job slot, downloading the input and running the job all happen
@@ -35,7 +36,13 @@ class NetworkMode(StrEnum):
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="AIMART_", env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_prefix="AIMART_",
+        env_file=".env",
+        extra="ignore",
+        # An error would quote the settings it was given, cut in the middle: the end of a secret.
+        hide_input_in_errors=True,
+    )
 
     # ---------------------------------------------------------------- service identity
     service_name: str = "AImart Parquet"
@@ -88,6 +95,39 @@ class Settings(BaseSettings):
     price_quantum_portfolio: str = "$1.00"
     bazaar_tag: str | None = Field(
         default=None, description="Optional discovery tag placed in accepts[].extra.tag."
+    )
+
+    # ---------------------------------------------------------------- prepaid credit
+    # credit/, docs/credit.md. Sold only when all of the first five are set, on mainnet; with
+    # none of them (the default) nothing about the service changes.
+    moove_api_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "API key of a Moove Receive Agent, which can create and read payment links and move "
+            "nothing. Never a key of another kind."
+        ),
+    )
+    moove_webhook_secret: SecretStr | None = Field(
+        default=None,
+        description="The signing secret of this service's webhook endpoint at Moove (whsec_...).",
+    )
+    credit_db: Path | None = Field(
+        default=None,
+        description=(
+            "SQLite file that holds who has how much credit. On a disk that one running service "
+            "writes and that outlives it: never Modal's Volume, which has no file locks, nor "
+            "Cloud Run's /tmp, which is the instance's memory."
+        ),
+    )
+    credit_seller_name: str | None = Field(
+        default=None, description="Who sells the credit, shown on the page before a person pays."
+    )
+    credit_seller_contact: str | None = Field(
+        default=None,
+        description="Where that page sends questions and refunds: an email or https address.",
+    )
+    credit_max_usd: int = Field(
+        default=5, ge=1, le=100, description="The most credit one payment buys, in US dollars."
     )
 
     # ---------------------------------------------------------------- limits
@@ -300,6 +340,12 @@ class Settings(BaseSettings):
         """
         return value.strip() if isinstance(value, str) else value
 
+    @field_validator("credit_db", mode="before")
+    @classmethod
+    def _blank_is_not_set(cls, value: object) -> object:
+        """As it is for the other credit settings: a blank path is '.', and would count as set."""
+        return None if isinstance(value, str) and not value.strip() else value
+
     @model_validator(mode="after")
     def _validate(self) -> Self:
         self.public_base_url = self.public_base_url.rstrip("/")
@@ -320,15 +366,27 @@ class Settings(BaseSettings):
             if not _PRICE.fullmatch(getattr(self, name)):
                 msg = f"AIMART_{name.upper()} must look like '$0.01'"
                 raise ValueError(msg)
-        state = self.demand_state_dir
-        if state is not None and state.is_relative_to(self.artifact_dir):
+        if self.credit_seller_contact and not _CONTACT.fullmatch(self.credit_seller_contact):
+            msg = "AIMART_CREDIT_SELLER_CONTACT must be an email or an https:// address"
+            raise ValueError(msg)
+        for name, rule in (
+            ("demand_state_dir", "must be a dot-folder such as .demand"),
+            ("credit_db", "must be in a dot-folder such as .credit"),
+        ):
+            kept = getattr(self, name)
+            if kept is None:
+                continue
+            # As the disk has them: one may be relative, hold '..', or lead there by a symlink.
+            place, artifacts = kept.resolve(), self.artifact_dir.resolve()
+            if not place.is_relative_to(artifacts):
+                continue
             # The store's sweep and eviction read every folder there whose name could be an
             # artifact id; a dot-folder never is one (artifacts._folders).
-            inside = state.relative_to(self.artifact_dir).parts
+            inside = place.relative_to(artifacts).parts
             if not inside or not inside[0].startswith("."):
                 msg = (
-                    "AIMART_DEMAND_STATE_DIR inside AIMART_ARTIFACT_DIR must be a dot-folder "
-                    "such as .demand, which the artifact store never takes for an artifact"
+                    f"AIMART_{name.upper()} inside AIMART_ARTIFACT_DIR {rule}, "
+                    "which the artifact store never takes for an artifact"
                 )
                 raise ValueError(msg)
         # A missing payee is checked by the HTTP app factory, not here: the local stdio MCP mode

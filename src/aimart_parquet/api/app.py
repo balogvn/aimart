@@ -37,11 +37,17 @@ from urllib.parse import urlsplit
 
 import anyio
 import anyio.to_thread
-from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Query, Request, UploadFile
 from fastapi import params as fastapi_params
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import HTTPException, RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+)
 from fastapi.routing import APIRoute
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ValidationError
@@ -78,6 +84,10 @@ from aimart_parquet.api.schemas import (
 )
 from aimart_parquet.artifacts import ArtifactStore, build_store
 from aimart_parquet.config import Settings, get_settings
+from aimart_parquet.credit import credit_enabled, why_off
+from aimart_parquet.credit.keys import bearer_key
+from aimart_parquet.credit.page import missing_page, order_page
+from aimart_parquet.credit.service import Credit, CreditOffer, CreditOrder, CreditStatus
 from aimart_parquet.demand import (
     NOT_CHARGED,
     SAVE_INTERVAL_S,
@@ -114,9 +124,9 @@ from aimart_parquet.service import Service, empty_upload, internal_error
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 
-    from starlette.responses import Response
     from starlette.types import Scope
 
+    from aimart_parquet.credit.moove import Moove
     from aimart_parquet.payments import Payments
 
 log = logging.getLogger("aimart")
@@ -125,6 +135,7 @@ MCP_BODY_LIMIT = 16 * 1024 * 1024
 JSON_BODY_LIMIT = 16 * 1024 * 1024
 SWEEP_INTERVAL_S = 60
 DEMAND_PATH = "/v1/demand"
+MOOVE_PATH = "/v1/credit/moove"  # the webhook address to register at Moove
 
 
 def _transport_security(settings: Settings) -> TransportSecuritySettings:
@@ -169,7 +180,10 @@ def _wrong_method(method: str, allow: str, base_url: str, *, about: str = "") ->
 
 
 def _mcp_entry(
-    mcp_app: ASGIApp, base_url: str, unserved: Callable[[str, str], None] | None
+    mcp_app: ASGIApp,
+    base_url: str,
+    unserved: Callable[[str, str], None] | None,
+    by_credit: Callable[[Scope, str, dict[str, Any]], bool] | None,
 ) -> ASGIApp:
     """The MCP app, which takes a POST of its address (``MessageLimit``), and no other method.
 
@@ -178,7 +192,7 @@ def _mcp_entry(
     such a server answer 405, and its clients then carry on without the stream; the SDK opened
     one all the same, silent until the client or the host's time limit ended it.
     """
-    posted = MessageLimit(mcp_app, unserved)
+    posted = MessageLimit(mcp_app, unserved, by_credit)
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         # rstrip: the MCP app's route also matches the address with a line break after it.
@@ -368,6 +382,18 @@ def _count_unserved(settings: Settings, demand: DemandSignals) -> Callable[[str,
             demand.payment(surface, payment_outcome(NOT_CHARGED, reason))
 
     return unserved
+
+
+def _by_credit(settings: Settings) -> Callable[[Scope, str, dict[str, Any]], bool]:
+    """Whether a tool call is one to charge to prepaid credit, as the MCP gate will find it."""
+    from aimart_parquet.payments.mcp_gate import credit_key_of  # noqa: PLC0415 - as below
+
+    sold = {op.tool for op in active_operations(settings)}
+
+    def by_credit(scope: Scope, tool: str, arguments: dict[str, Any]) -> bool:
+        return tool in sold and credit_key_of(arguments, Request(scope).headers) is not None
+
+    return by_credit
 
 
 def _form_check(
@@ -562,10 +588,66 @@ class InternalErrorMiddleware:
             await JSONResponse(error.to_dict(), status_code=error.http_status)(scope, receive, send)
 
 
+def _credit_routes(app: FastAPI, credit: Credit, settings: Settings) -> None:
+    """Prepaid credit (``credit/``): buying it, what is left, the page a person reads before
+    paying, and the address Moove's webhooks come to. On REST the key is a bearer token."""
+    free: dict[str, Any] = {"security": []}
+    private = {"Cache-Control": "no-store"}  # these answers hold the key
+
+    @app.post(
+        "/v1/credit",
+        summary="Buy prepaid credit, for agents that cannot sign x402 payments (free to call)",
+        description="Opens a page where a person pays once, through a Moove payment link, and "
+        "returns it with a secret `credit_key`. Send that key as `Authorization: Bearer "
+        "<credit_key>` with each paid call instead of an x402 payment: the price is taken from "
+        "the credit, only when the call succeeds. Sent here, it adds to the same credit.",
+        openapi_extra=free,
+    )
+    async def buy_credit(body: CreditOrder, request: Request, response: Response) -> CreditOffer:
+        response.headers.update(private)
+        return await credit.buy(
+            body.amount_usd, key=bearer_key(request.headers), caller=credit.caller(request)
+        )
+
+    @app.get(
+        "/v1/credit",
+        summary="What is left of prepaid credit (free)",
+        description="Send the key as `Authorization: Bearer <credit_key>`.",
+        openapi_extra=free,
+    )
+    async def check_credit(request: Request, response: Response) -> CreditStatus:
+        response.headers.update(private)
+        return await credit.check(bearer_key(request.headers) or "")
+
+    @app.get("/credit/{order_id}", include_in_schema=False, response_class=HTMLResponse)
+    async def credit_page(order_id: str) -> HTMLResponse:
+        order = await credit.order(order_id)
+        if order is None:
+            html, headers = missing_page(settings)
+            return HTMLResponse(html, status_code=404, headers=headers)
+        html, headers = order_page(settings, order, credit.now())
+        return HTMLResponse(html, headers=headers)
+
+    @app.post(MOOVE_PATH, include_in_schema=False)
+    async def moove_webhook(request: Request, afterwards: BackgroundTasks) -> dict[str, bool]:
+        raw = await request.body()  # as it came: Moove signs the bytes, not the JSON in them
+        headers = request.headers
+        if not await credit.hear(
+            raw, headers.get("moove-signature"), headers.get("moove-timestamp")
+        ):
+            raise InvalidRequest("Moove did not sign this in the last 5 minutes.")
+        afterwards.add_task(credit.work)
+        return {"received": True}
+
+
 def create_app(
-    settings: Settings | None = None, *, payments: Payments | Literal[False] | None = None
+    settings: Settings | None = None,
+    *,
+    payments: Payments | Literal[False] | None = None,
+    moove: Moove | None = None,
 ) -> FastAPI:
-    """Build the app. ``payments=None`` builds them from settings, ``False`` disables them."""
+    """Build the app. ``payments=None`` builds them from settings, ``False`` disables them.
+    ``moove`` replaces the client of Moove's API, where the settings turn prepaid credit on."""
     settings = settings or get_settings()
     configure_logging(settings.log_level, json_logs=settings.log_json)
     store = build_store(settings)
@@ -601,8 +683,16 @@ def create_app(
     elif payments:
         pay = payments
 
-    gate = pay.mcp_extension(store=store, demand=demand) if pay else None
-    mcp = build_mcp(service, settings, local_mode=False, extensions=[gate] if gate else [])
+    credit: Credit | None = None
+    if pay is not None and credit_enabled(settings):
+        credit = Credit.from_settings(settings, store=store, demand=demand, moove=moove)
+    elif (reason := why_off(settings)) is not None:
+        log.error("prepaid credit is configured in part, so it is off", extra={"reason": reason})
+
+    gate = pay.mcp_extension(store=store, demand=demand, credit=credit) if pay else None
+    mcp = build_mcp(
+        service, settings, local_mode=False, extensions=[gate] if gate else [], credit=credit
+    )
     if gate is not None:
         gate.check_arguments = argument_checker(mcp, service)
         gate.check_free = schema_checker(mcp)
@@ -621,6 +711,8 @@ def create_app(
                 tg.start_soon(_sweeper, store)
                 if demand.persistent:
                     tg.start_soon(_demand_saver, demand)
+                if credit is not None:
+                    tg.start_soon(credit.run)
                 log.info(
                     "started",
                     extra={
@@ -634,6 +726,8 @@ def create_app(
                 tg.cancel_scope.cancel()
         finally:
             demand.flush()  # what this container counted last, before a deploy replaces it
+        if credit is not None:
+            await credit.aclose()
         if pay is not None:
             await pay.aclose()
 
@@ -652,6 +746,7 @@ def create_app(
     app.state.settings = settings
     app.state.service = service
     app.state.payments = pay
+    app.state.credit = credit
     app.openapi = _openapi_with_guidance(app, settings)  # type: ignore[method-assign]
 
     # ------------------------------------------------------------------ errors
@@ -850,6 +945,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="Not Found")
         return demand.snapshot()
 
+    if credit is not None:
+        _credit_routes(app, credit, settings)
+
     if quantum_enabled(settings):  # keep in step with pricing.active_operations()
 
         @app.post(
@@ -880,10 +978,16 @@ def create_app(
         from aimart_parquet.payments import carries_payment  # noqa: PLC0415 - loaded with pay
 
         def paying(scope: Scope) -> bool:
-            return carries_payment(Request(scope))
+            request = Request(scope)
+            # Over MCP a key comes with each message of a connection, whatever it asks:
+            # MessageLimit tells which of them it pays for.
+            keyed = credit is not None and scope["path"] != MCP_PATH
+            return carries_payment(request) or (keyed and bearer_key(request.headers) is not None)
 
         app.middleware("http")(
-            pay.http_middleware(prevalidate=_body_check(app, service), store=store, demand=demand)
+            pay.http_middleware(
+                prevalidate=_body_check(app, service), store=store, demand=demand, credit=credit
+            )
         )
         form_paths, form_check = _form_check(app, paying, demand)
         # Added after the payment middleware, so it runs before it (and inside BodyLimit).
@@ -892,7 +996,8 @@ def create_app(
     # What no route takes: /mcp, and a 404 for the rest. It was a mount at "/", which matches
     # every path in full, so a route asked for with the wrong method was that 404 too, and the
     # router never got to its 405.
-    app.router.default = _mcp_entry(mcp_app, settings.public_base_url, unserved)
+    by_credit = _by_credit(settings) if credit is not None else None
+    app.router.default = _mcp_entry(mcp_app, settings.public_base_url, unserved, by_credit)
 
     # Inside BodyLimit, whose 413 needs no whole body.
     app.add_middleware(
@@ -908,7 +1013,7 @@ def create_app(
         default_limit=JSON_BODY_LIMIT,
         upload_limit=settings.max_input_bytes + 1024 * 1024,
         upload_paths=("/v1/convert/upload",),
-        small_paths=("/v1/verify", "/v1/feedback"),
+        small_paths=("/v1/verify", "/v1/feedback", "/v1/credit"),
     )
     app.add_middleware(
         RateLimitMiddleware,

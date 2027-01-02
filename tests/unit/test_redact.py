@@ -107,9 +107,10 @@ def test_the_nested_token_is_one() -> None:
         "x" + "eyJ" * 70_000,
         "xeyJa." * 35_000,
         "x" + ("a" * 5 + "eyJ") * 26_000,
+        "aic_" * 50_000,
         "bearer " * 30_000,
     ],
-    ids=["eyJ", "eyJ.", "words", "bearer"],
+    ids=["eyJ", "eyJ.", "words", "aic_", "bearer"],
 )
 def test_a_long_text_takes_time_in_step_with_its_length(text: str) -> None:
     """No part of a text is read more than a few times."""

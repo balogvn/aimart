@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from aimart_parquet import __version__
+from aimart_parquet.credit import credit_enabled
 from aimart_parquet.engine.detect import SUPPORTED_EXTENSIONS
 from aimart_parquet.engine.export import MAX_MARKDOWN_BYTES
 from aimart_parquet.engine.models import EXPORT_FORMATS, OUTPUT_FORMATS
@@ -78,13 +79,27 @@ def _mcp_inputs(settings: Settings) -> str:
     )
 
 
+def _credit(settings: Settings) -> dict[str, Any]:
+    """Prepaid credit, where this deployment sells it: for agents with no wallet of their own."""
+    return {
+        "for": "agents that cannot sign x402 payments",
+        "how": "a person pays once on a page you show them, and you send the credit_key with each "
+        "paid call; the prices are the same, and a call that fails is not charged",
+        "buy": f"POST /v1/credit or the buy_credit tool, $1 to ${settings.credit_max_usd} at once",
+        "check": "GET /v1/credit or the check_credit tool",
+        "send_the_key": "REST: Authorization: Bearer <credit_key>; MCP: the credit_key argument",
+    }
+
+
 def pricing(settings: Settings, networks: list[dict[str, str]]) -> dict[str, Any]:
+    sells_credit = credit_enabled(settings)
     return {
         "currency": "USDC",
         "protocol": "x402",
         "x402Version": 2,
         "networks": networks,
         "charged": "only on success (HTTP < 400 / MCP isError=false)",
+        **({"prepaid_credit": _credit(settings)} if sells_credit else {}),
         "data_retention": retention_policy(settings),
         "operations": [
             {
@@ -109,6 +124,11 @@ def pricing(settings: Settings, networks: list[dict[str, str]]) -> dict[str, Any
             "POST /v1/feedback and the request_capability tool",
             "GET /v1/artifacts/{id}/{filename} (signed link)",
             "MCP initialize, tools/list, verify_provenance and request_capability",
+            *(
+                ["POST /v1/credit, GET /v1/credit, and the buy_credit and check_credit tools"]
+                if sells_credit
+                else []
+            ),
         ],
     }
 
@@ -144,8 +164,22 @@ def retention_policy(settings: Settings) -> dict[str, Any]:
             "request method, path, status and duration, and for a job that failed unexpectedly "
             "its error type and code location; never file contents"
         ),
+        **(
+            {
+                "credit": "for prepaid credit, for as long as the seller keeps its books: a hash "
+                "of the key, each payment (with its transaction id where Moove sent one), and each "
+                "charge with its time and tool; never your data"
+            }
+            if credit_enabled(settings)
+            else {}
+        ),
         "training": "your data is never used to train models",
-        "sharing": "none; the payment facilitator sees the payment, never the data",
+        "sharing": "none; the payment facilitator sees the payment, never the data"
+        + (
+            "; Moove takes the payment for prepaid credit on its own site and never gets the data"
+            if credit_enabled(settings)
+            else ""
+        ),
         "local_mode": "the free local server never sends files anywhere",
         "details": "https://github.com/balogvn/aimart/blob/main/docs/privacy.md",
     }
@@ -179,7 +213,7 @@ def robots_txt(settings: Settings) -> str:
         f"# What it does and how to call it: {base}/llms.txt (and {base}/openapi.json).\n"
         "User-agent: *\n"
         "Allow: /\n"
-        "Disallow: /v1/artifacts/\n"
+        "Disallow: /v1/artifacts/\n" + ("Disallow: /credit/\n" if credit_enabled(settings) else "")
     )
 
 
@@ -201,6 +235,16 @@ def llms_txt(settings: Settings) -> str:
         f"- [x402 discovery]({base}/.well-known/x402): payable resources",
         f"- [Wallet recipes]({RECIPES_URL}): pay from a Coinbase or Circle wallet in minutes; "
         "coding agents: `npx skills@1.7.5 add balogvn/aimart`",
+        *(
+            [
+                "- No wallet? The free `buy_credit` tool (or `POST /v1/credit`) gives you a page "
+                f"where a person pays once, $1 to ${settings.credit_max_usd}, and a `credit_key` "
+                "to send with each paid call: the tool's `credit_key` argument, or "
+                "`Authorization: Bearer <credit_key>` on REST. Same prices."
+            ]
+            if credit_enabled(settings)
+            else []
+        ),
         "",
         "## Operations",
         "",
